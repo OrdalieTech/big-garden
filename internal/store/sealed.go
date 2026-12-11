@@ -11,6 +11,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"math"
 	"strings"
 	"sync"
 )
@@ -56,6 +57,17 @@ func sealable(key string) bool {
 // SealedSize is the stored size of n bytes of plaintext.
 func SealedSize(n int64) int64 { return sealHeader + n + 16*max(1, (n+Segment-1)/Segment) }
 
+func parseHeader(hdr []byte) (int64, error) {
+	if len(hdr) < sealHeader || string(hdr[:4]) != "BGS1" {
+		return 0, errors.New("store: not a sealed object")
+	}
+	size := binary.BigEndian.Uint64(hdr[20:sealHeader])
+	if size > math.MaxInt64/2 {
+		return 0, errors.New("store: invalid sealed length")
+	}
+	return int64(size), nil
+}
+
 func (s *sealed) aead(hdr []byte) (cipher.AEAD, error) {
 	k, err := hkdf.Key(sha256.New, s.key, hdr[4:20], "big-garden sealed object v1", 32)
 	if err != nil {
@@ -93,8 +105,13 @@ func (z *sealer) segment(i int64) ([]byte, error) {
 		return seg, nil
 	}
 	plain := make([]byte, min(Segment, z.n-i*Segment))
-	if _, err := z.body.ReadAt(plain, i*Segment); err != nil && err != io.EOF {
-		return nil, err
+	if len(plain) > 0 {
+		if k, err := z.body.ReadAt(plain, i*Segment); k != len(plain) || (err != nil && err != io.EOF) {
+			if err == nil || err == io.EOF {
+				err = io.ErrUnexpectedEOF
+			}
+			return nil, err
+		}
 	}
 	if len(z.segs) >= 8 {
 		clear(z.segs)
@@ -170,10 +187,11 @@ func (s *sealed) Get(ctx context.Context, key, ifNoneMatch string, max int64) (O
 	if err != nil {
 		return o, err
 	}
-	if len(o.Body) < sealHeader || int64(binary.BigEndian.Uint64(o.Body[20:sealHeader])) > max {
-		return Object{}, &Error{Outcome: Failed, Op: "get", Key: key, Err: errors.New("sealed object above the bound, or no header")}
+	size, herr := parseHeader(o.Body)
+	if herr != nil || size > max || int64(len(o.Body)) != SealedSize(size) {
+		return Object{}, &Error{Outcome: Failed, Op: "get", Key: key, Err: ErrSealBroken}
 	}
-	r, err := s.open(o.Body, 0, max, bytes.NewReader(o.Body[sealHeader:]))
+	r, err := s.open(o.Body, 0, size, bytes.NewReader(o.Body[sealHeader:]), true)
 	if err == nil {
 		o.Body, err = io.ReadAll(r)
 	}
@@ -186,6 +204,9 @@ func (s *sealed) Get(ctx context.Context, key, ifNoneMatch string, max int64) (O
 func (s *sealed) Open(ctx context.Context, key string, off, n int64) (io.ReadCloser, error) {
 	if !sealable(key) {
 		return s.Store.Open(ctx, key, off, n)
+	}
+	if off < 0 {
+		return nil, &Error{Outcome: Failed, Op: "get", Key: key, Err: errors.New("store: negative offset")}
 	}
 	s.mu.Lock()
 	hdr := s.heads[key]
@@ -201,6 +222,9 @@ func (s *sealed) Open(ctx context.Context, key string, off, n int64) (io.ReadClo
 		if err != nil {
 			return nil, &Error{Outcome: Unknown, Op: "get", Key: key, Err: err}
 		}
+		if _, herr := parseHeader(hdr); herr != nil {
+			return nil, &Error{Outcome: Failed, Op: "get", Key: key, Err: ErrSealBroken}
+		}
 		s.mu.Lock()
 		if len(s.heads) >= 4096 {
 			clear(s.heads)
@@ -208,17 +232,39 @@ func (s *sealed) Open(ctx context.Context, key string, off, n int64) (io.ReadClo
 		s.heads[key] = hdr
 		s.mu.Unlock()
 	}
-	size := int64(binary.BigEndian.Uint64(hdr[20:]))
-	first, last := off/Segment, (min(off+n, size)-1)/Segment
+	size, herr := parseHeader(hdr)
+	if herr != nil {
+		return nil, &Error{Outcome: Failed, Op: "get", Key: key, Err: ErrSealBroken}
+	}
+	if size == 0 {
+		// Authenticate the empty segment's 16-byte GCM tag even for 0-byte objects.
+		body, err := s.Store.Open(ctx, key, sealHeader, 17)
+		if err != nil {
+			return nil, err
+		}
+		r, err := s.open(hdr, 0, 0, body, true)
+		if err != nil {
+			body.Close()
+			return nil, &Error{Outcome: Failed, Op: "get", Key: key, Err: err}
+		}
+		return opened{r, body}, nil
+	}
 	if off >= size || n <= 0 {
 		return io.NopCloser(bytes.NewReader(nil)), nil
 	}
+	n = min(n, size-off)
+	first, last := off/Segment, (off+n-1)/Segment
 	from := sealHeader + first*(Segment+16)
-	body, err := s.Store.Open(ctx, key, from, SealedSize(min(size, (last+1)*Segment))-from)
+	atEnd := (last+1)*Segment >= size
+	want := SealedSize(min(size, (last+1)*Segment)) - from
+	if atEnd {
+		want++ // detect trailing bytes past SealedSize(size)
+	}
+	body, err := s.Store.Open(ctx, key, from, want)
 	if err != nil {
 		return nil, err
 	}
-	r, err := s.open(hdr, off, n, body)
+	r, err := s.open(hdr, off, n, body, atEnd)
 	if err != nil {
 		body.Close()
 		return nil, &Error{Outcome: Failed, Op: "get", Key: key, Err: err}
@@ -238,22 +284,42 @@ func (o opened) Close() error {
 
 // open returns a reader of at most n plaintext bytes from off, decrypting
 // the segments body yields from the one holding off.
-func (s *sealed) open(hdr []byte, off, n int64, body io.Reader) (*io.PipeReader, error) {
-	if len(hdr) < sealHeader || string(hdr[:4]) != "BGS1" {
-		return nil, errors.New("store: not a sealed object")
+func (s *sealed) open(hdr []byte, off, n int64, body io.Reader, checkEOF bool) (*io.PipeReader, error) {
+	size, err := parseHeader(hdr)
+	if err != nil {
+		return nil, ErrSealBroken
 	}
 	hdr = hdr[:sealHeader]
 	gcm, err := s.aead(hdr)
 	if err != nil {
 		return nil, err
 	}
-	size := int64(binary.BigEndian.Uint64(hdr[20:]))
-	if size < 0 || off > size {
+	if off < 0 || off > size {
 		return nil, errors.New("store: a sealed object shorter than the range")
 	}
 	seg, src := off/Segment, body
 	pr, pw := io.Pipe()
 	go func() {
+		if size == 0 {
+			var tag [16]byte
+			if _, err := io.ReadFull(src, tag[:]); err != nil {
+				pw.CloseWithError(ErrSealBroken)
+				return
+			}
+			if _, err := gcm.Open(nil, nonce(0), tag[:], hdr); err != nil {
+				pw.CloseWithError(ErrSealBroken)
+				return
+			}
+			if checkEOF {
+				var extra [1]byte
+				if k, _ := src.Read(extra[:]); k > 0 {
+					pw.CloseWithError(ErrSealBroken)
+					return
+				}
+			}
+			pw.Close()
+			return
+		}
 		skip, left := off-seg*Segment, min(n, size-off)
 		buf := make([]byte, Segment+16)
 		for i := seg; left > 0; i++ {
@@ -272,6 +338,13 @@ func (s *sealed) open(hdr []byte, off, n int64, body io.Reader) (*io.PipeReader,
 				return
 			}
 			skip, left = 0, left-int64(len(plain))
+		}
+		if checkEOF {
+			var extra [1]byte
+			if k, _ := src.Read(extra[:]); k > 0 {
+				pw.CloseWithError(ErrSealBroken)
+				return
+			}
 		}
 		pw.Close()
 	}()

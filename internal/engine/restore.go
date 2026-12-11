@@ -190,6 +190,23 @@ func OpenWarm(ctx context.Context, drv *Driver, path string, maxPages uint32, h 
 	return d, nil
 }
 
+// Verify runs the cold-restore gate (full-file checksum, _state_meta,
+// schema check and integrity_check up to 256 MiB) on an already-open DB.
+func (d *DB) Verify(ctx context.Context, h *head.Head) error {
+	full, err := fileImage(d.main, h.Sequence)
+	if err != nil {
+		return err
+	}
+	if full != (Image{h.Sequence, h.PageCount, h.DatabaseChecksum}) {
+		return fmt.Errorf("%w: file image %+v differs from the head", ErrCorrupt, full)
+	}
+	c := &DB{db: sql.OpenDB(connector{&sqlite.Driver{}, fileDSN(d.path, "ro")})}
+	if c.conn, err = c.db.Conn(ctx); err == nil {
+		err = c.check(h, false)
+	}
+	return errors.Join(err, c.close())
+}
+
 // CheckObjects verifies each object's length, SHA-256 and LTX frame bounds
 // against its reference without touching any database file.
 func CheckObjects(refs []head.Ref, objs []io.ReaderAt) error {

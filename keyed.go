@@ -47,6 +47,9 @@ func (n *Node) forgetRef(key string) {
 // ReadStale when maxAge > 0, or linearizable Read when maxAge <= 0. On
 // CodeNotFound or CodeIncarnationMismatch it refreshes the cached Ref once.
 func (n *Node) ReadKey(ctx context.Context, key string, schema uint32, maxAge time.Duration, fn func(*View) error) (Result, error) {
+	if ctx == nil || fn == nil {
+		return Result{}, invalid("nil context or callback")
+	}
 	cb := func(v *View) ([]byte, error) { return nil, fn(v) }
 	for attempt := range 2 {
 		ref, err := n.resolveCached(ctx, key, attempt > 0)
@@ -101,9 +104,10 @@ func (n *Node) mutateKey(ctx context.Context, key string, onMissing func() (Ref,
 		}
 		if ge, ok := hasCode(err, CodeNotOwner); ok && ge.Route != nil {
 			if _, terr := n.Takeover(ctx, *ge.Route); terr != nil {
-				if _, ok := hasCode(terr, CodeRouteChanged); !ok {
+				if _, ok := hasCode(terr, CodeRouteChanged, CodeNotFound, CodeIncarnationMismatch); !ok {
 					return Result{}, terr
 				}
+				n.forgetRef(key)
 			}
 			continue
 		}
@@ -119,7 +123,10 @@ func (n *Node) mutateKey(ctx context.Context, key string, onMissing func() (Ref,
 // Write creates or updates key in a single durable transaction, acquiring
 // ownership via Takeover if needed and retrying transient route races.
 func (n *Node) Write(ctx context.Context, key string, schema uint32, fn func(*Tx) error) (Result, error) {
-	id, err := NewMutationID(time.Now())
+	if ctx == nil || fn == nil {
+		return Result{}, invalid("nil context or callback")
+	}
+	id, err := NewMutationID(n.now())
 	if err != nil {
 		return Result{}, err
 	}

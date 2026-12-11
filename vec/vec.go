@@ -196,7 +196,7 @@ func quantize(args []driver.Value) (driver.Value, error) {
 // Quantize returns the binary vector of the float32 vector v (see
 // vec_quantize_binary), for code that builds packed bit chunks itself.
 func Quantize(v []byte) []byte {
-	out := make([]byte, len(v)/32)
+	out := make([]byte, (len(v)/4+7)/8)
 	for i := 0; 4*i+4 <= len(v); i++ {
 		if at(v[4*i:]) > 0 {
 			out[i/8] |= 1 << (i % 8)

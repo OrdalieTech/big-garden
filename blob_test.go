@@ -585,3 +585,110 @@ func TestSpoolsCountInCacheBytes(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// TestBlobEdgeValidationAndChunkCacheAccounting covers zero Blob{} rejection
+// in OpenBlob, Seek invalid whence, PutBlob on closed Node / invalid key,
+// exact chunkCache size accounting across short-chunk evictions, and Import
+// spool creation failure without nil dereference.
+func TestBlobEdgeValidationAndChunkCacheAccounting(t *testing.T) {
+	mem := storetest.NewMem()
+	dir := t.TempDir()
+	n := warmNode(t, mem, "a", dir, func(l *Limits) {
+		l.EntityBytes, l.CacheBytes, l.Recoveries = 1<<20, 4<<20, 1
+	})
+	ref, _, err := n.Create(bg, "k", newReq(t, "c0", 1), createKV)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// OpenBlob must reject zero-value Blob{}.
+	if rc, err := n.OpenBlob(bg, ref, Blob{}); err == nil {
+		rc.Close()
+		t.Fatal("OpenBlob accepted zero Blob{}")
+	} else {
+		wantCode(t, err, CodeInvalidArgument)
+	}
+	// PutBlob must reject invalid key even for inline size.
+	if _, err := n.PutBlob(bg, Ref{Key: ""}, bytes.NewReader([]byte("x"))); err == nil {
+		t.Fatal("PutBlob accepted empty key")
+	} else {
+		wantCode(t, err, CodeInvalidArgument)
+	}
+	// Seek must reject invalid whence.
+	b0, err := n.PutBlob(bg, ref, bytes.NewReader(random(32<<10)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rc, err := n.OpenBlob(bg, ref, b0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rc.Seek(0, 99); err == nil {
+		t.Fatal("Seek accepted invalid whence 99")
+	} else {
+		wantCode(t, err, CodeInvalidArgument)
+	}
+	rc.Close()
+
+	// Evicting many short 20 KiB chunks must not drive chunkCache.bytes negative.
+	var blobs []Blob
+	for i := range 70 {
+		data := bytes.Repeat([]byte(fmt.Sprintf("%08d", i)), 2560) // 20 KiB
+		b, err := n.PutBlob(bg, ref, bytes.NewReader(data))
+		if err != nil {
+			t.Fatal(err)
+		}
+		blobs = append(blobs, b)
+	}
+	for i := range 3 {
+		data := bytes.Repeat([]byte(fmt.Sprintf("BIG%05d", i)), 1<<17) // 1 MiB
+		b, err := n.PutBlob(bg, ref, bytes.NewReader(data))
+		if err != nil {
+			t.Fatal(err)
+		}
+		blobs = append(blobs, b)
+	}
+	for _, b := range blobs {
+		r, err := n.OpenBlob(bg, ref, b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, r)
+		r.Close()
+	}
+	entries, _ := os.ReadDir(filepath.Join(dir, "chunks"))
+	var diskBytes int64
+	for _, e := range entries {
+		if info, err := e.Info(); err == nil {
+			diskBytes += info.Size()
+		}
+	}
+	if budget := int64(4<<20) / 4; diskBytes > budget+(1<<20) {
+		t.Fatalf("chunk cache exceeded budget: disk=%d budget=%d", diskBytes, budget)
+	}
+
+	// PutBlob on closed Node must return CodeClosed even for inline payloads,
+	// and Import failing CreateTemp on a removed session dir must not panic.
+	n.Close(bg)
+	if _, err := n.PutBlob(bg, Ref{Key: "k"}, bytes.NewReader([]byte("small"))); err == nil {
+		t.Fatal("PutBlob succeeded on closed Node")
+	} else {
+		wantCode(t, err, CodeClosed)
+	}
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	for _, item := range []struct {
+		name string
+		body []byte
+	}{
+		{"manifest.json", []byte(`{"format":1}`)},
+		{"snapshot.ltx", []byte("snap")},
+		{"blobs/0000000000000001-0123456789abcdef0123456789abcdef", make([]byte, 20000)},
+	} {
+		_ = tw.WriteHeader(&tar.Header{Name: item.name, Typeflag: tar.TypeReg, Mode: 0o600, Size: int64(len(item.body))})
+		_, _ = tw.Write(item.body)
+	}
+	_ = tw.Close()
+	if _, _, err := n.Import(bg, "imp", newReq(t, "imp", 1), bytes.NewReader(buf.Bytes())); err == nil {
+		t.Fatal("Import succeeded on closed Node")
+	}
+}

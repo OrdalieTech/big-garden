@@ -103,6 +103,15 @@ func (c *chunker) close() {
 // uploads them after birth.json (DECISIONS D33); the spool is removed when
 // that Create succeeds, or after blobLinkWindow.
 func (n *Node) PutBlob(ctx context.Context, ref Ref, r io.Reader) (Blob, error) {
+	if ctx == nil || r == nil {
+		return Blob{}, invalid("nil context or reader")
+	}
+	if err := head.ValidKey(ref.Key); err != nil {
+		return Blob{}, invalid(err.Error())
+	}
+	if n.isClosed() {
+		return Blob{}, newError(CodeClosed, "", nil)
+	}
 	unborn := ref.Incarnation == head.ID{}
 	src, copied := r.(*blobReader)
 	copied = copied && !unborn && src.n == n && src.off == 0 && src.f.Size > inlineFile && src.f.Size <= 5<<30
@@ -268,7 +277,12 @@ func file(ctx context.Context, query func(context.Context, string, []any, func(*
 // Node's chunk cache. Reads use ctx; a blob unlinked and collected since
 // the read answers not_found.
 func (n *Node) OpenBlob(ctx context.Context, ref Ref, b Blob) (io.ReadSeekCloser, error) {
-	if len(b.f.Chunks) != int((b.f.Size+engine.FileChunk-1)/engine.FileChunk)*32 && b.f.Inline == nil {
+	if err := head.ValidKey(ref.Key); err != nil {
+		return nil, invalid(err.Error())
+	}
+	inlineOK := b.f.Inline != nil && b.f.Size >= 0 && int64(len(b.f.Inline)) == b.f.Size
+	blobOK := b.f.Object != "" && b.f.Size > 0 && len(b.f.Chunks) == int((b.f.Size+engine.FileChunk-1)/engine.FileChunk)*32
+	if !inlineOK && !blobOK {
 		return nil, invalid("not a Blob of View.File or PutBlob")
 	}
 	return &blobReader{n: n, ctx: ctx, key: head.BlobPrefix(ref.Key, ref.Incarnation) + b.f.Object, f: b.f, last: -2}, nil
@@ -339,12 +353,7 @@ func (r *blobReader) chunk(i int64) ([]byte, error) {
 	return b, nil
 }
 
-func (r *blobReader) ReadAt(p []byte, off int64) (int, error) {
-	if off < 0 {
-		return 0, invalid("negative offset")
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
+func (r *blobReader) readAtLocked(p []byte, off int64) (int, error) {
 	k := 0
 	for k < len(p) && off < r.f.Size {
 		var b []byte
@@ -366,8 +375,19 @@ func (r *blobReader) ReadAt(p []byte, off int64) (int, error) {
 	return k, nil
 }
 
+func (r *blobReader) ReadAt(p []byte, off int64) (int, error) {
+	if off < 0 {
+		return 0, invalid("negative offset")
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.readAtLocked(p, off)
+}
+
 func (r *blobReader) Read(p []byte) (int, error) {
-	k, err := r.ReadAt(p, r.off)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	k, err := r.readAtLocked(p, r.off)
 	r.off += int64(k)
 	if err == io.EOF && k > 0 {
 		err = nil
@@ -376,11 +396,16 @@ func (r *blobReader) Read(p []byte) (int, error) {
 }
 
 func (r *blobReader) Seek(off int64, whence int) (int64, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	switch whence {
+	case io.SeekStart:
 	case io.SeekCurrent:
 		off += r.off
 	case io.SeekEnd:
 		off += r.f.Size
+	default:
+		return r.off, invalid("invalid seek whence")
 	}
 	if off < 0 {
 		return r.off, invalid("negative position")
@@ -402,10 +427,15 @@ func (r *blobReader) Close() error {
 // The chunk cache: verified chunks by SHA-256 under CacheDir/chunks, shared
 // by the Node's sessions, within a quarter of CacheBytes. A chunk is checked
 // again on every hit, so a damaged file is dropped, never served.
+type cachedChunk struct {
+	used time.Time
+	size int64
+}
+
 type chunkCache struct {
 	mu    sync.Mutex
 	dir   string
-	used  map[[32]byte]time.Time
+	used  map[[32]byte]cachedChunk
 	bytes int64
 }
 
@@ -421,7 +451,13 @@ func (n *Node) cached(sum [32]byte) []byte {
 		return nil
 	}
 	c.mu.Lock()
-	c.used[sum] = time.Now()
+	if ent, ok := c.used[sum]; ok {
+		ent.used = time.Now()
+		c.used[sum] = ent
+	} else {
+		c.used[sum] = cachedChunk{used: time.Now(), size: int64(len(b))}
+		c.bytes += int64(len(b))
+	}
 	c.mu.Unlock()
 	return b
 }
@@ -442,25 +478,25 @@ func (n *Node) keep(sum [32]byte, b []byte) {
 	if _, ok := c.used[sum]; !ok {
 		c.bytes += int64(len(b))
 	}
-	c.used[sum] = time.Now()
+	c.used[sum] = cachedChunk{used: time.Now(), size: int64(len(b))}
 	for c.bytes > n.cfg.Limits.CacheBytes/4 && len(c.used) > 1 { // least recently used first
 		var old [32]byte
 		var at time.Time
-		for s, t := range c.used {
-			if at.IsZero() || t.Before(at) {
-				old, at = s, t
+		for s, ent := range c.used {
+			if at.IsZero() || ent.used.Before(at) {
+				old, at = s, ent.used
 			}
 		}
 		os.Remove(filepath.Join(c.dir, hex.EncodeToString(old[:])))
+		c.bytes -= c.used[old].size
 		delete(c.used, old)
-		c.bytes -= engine.FileChunk // at most: a short last chunk is undercounted, never over
 	}
 }
 
 // openChunks indexes the chunks earlier sessions left.
 func (n *Node) openChunks() error {
 	c := &n.chunks
-	c.dir, c.used = filepath.Join(n.cfg.CacheDir, "chunks"), map[[32]byte]time.Time{}
+	c.dir, c.used = filepath.Join(n.cfg.CacheDir, "chunks"), map[[32]byte]cachedChunk{}
 	if err := os.MkdirAll(c.dir, 0o700); err != nil {
 		return newError(CodeUnavailable, "chunk cache dir", err)
 	}
@@ -472,7 +508,7 @@ func (n *Node) openChunks() error {
 			os.Remove(filepath.Join(c.dir, d.Name()))
 			continue
 		}
-		c.used[sum], c.bytes = info.ModTime(), c.bytes+info.Size()
+		c.used[sum], c.bytes = cachedChunk{used: info.ModTime(), size: info.Size()}, c.bytes+info.Size()
 	}
 	return nil
 }

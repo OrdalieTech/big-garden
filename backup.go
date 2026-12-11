@@ -69,9 +69,11 @@ func (n *Node) Export(ctx context.Context, ref Ref, w io.Writer) (Version, error
 		return Version{}, err
 	}
 	for _, f := range blobs {
-		r, _ := n.OpenBlob(ctx, ref, blobOf(f))
-		err := entry("blobs/"+f.Object, f.Size, r)
-		r.Close()
+		r, err := n.OpenBlob(ctx, ref, blobOf(f))
+		if err == nil {
+			err = entry("blobs/"+f.Object, f.Size, r)
+			r.Close()
+		}
 		if e := (*Error)(nil); errors.As(err, &e) && e.Code == CodeNotFound { // not the entity: retryable
 			err = newError(CodeUnavailable, "a blob was collected during the export: export again", e)
 		}
@@ -267,7 +269,7 @@ func (n *Node) readArchive(r io.Reader) (manifest, *spool, map[string]spooled, e
 		}
 		f, err := os.CreateTemp(n.dir, "import-*")
 		if err != nil {
-			return m, nil, spools, newError(CodeUnavailable, "import spool", err)
+			return m, snap, spools, newError(CodeUnavailable, "import spool", err)
 		}
 		sp := spooled{file: f}
 		c := &chunker{whole: sha256.New(), part: sha256.New(), f: &sp.f}

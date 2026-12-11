@@ -155,13 +155,21 @@ func (n *Node) owned(ctx context.Context, e *entity, ref Ref, t0 time.Time) erro
 	if err := n.ownedHead(ctx, e, ref, t0); err != nil {
 		return err
 	}
+	h, etag := e.h, e.etag
+	if e.db != nil && e.unverified {
+		if e.db.Verify(ctx, h) == nil {
+			e.unverified = false
+		} else {
+			e.discard()
+		}
+	}
 	if t0.IsZero() && e.db != nil && e.pages == nil { // follower image lacks replay counts for mutation maintenance
 		n.park(e)
 	}
 	if e.db != nil {
 		return nil
 	}
-	if err := n.activateMode(ctx, e, e.h, e.etag, !t0.IsZero()); err != nil {
+	if err := n.activateMode(ctx, e, h, etag, !t0.IsZero()); err != nil {
 		return err
 	}
 	if t0.IsZero() && !n.mine(e.h) {
@@ -368,6 +376,9 @@ func (n *Node) current(ctx context.Context, key string, inc head.ID) (*head.Head
 // issued after the call began (PROTOCOL §3), on any Node: ownership is not
 // needed, the image is checked against that head (D24).
 func (n *Node) Read(ctx context.Context, ref Ref, schema uint32, fn func(*View) ([]byte, error)) (res Result, err error) {
+	if ctx == nil || fn == nil {
+		return Result{}, invalid("nil context or callback")
+	}
 	defer func() { n.observe(ref.Key, true, res, err) }()
 	t0 := time.Now()
 	e, err := n.enter(ctx, ref.Key, &MutationID{}, nil, true)
@@ -400,6 +411,9 @@ func (n *Node) Read(ctx context.Context, ref Ref, schema uint32, fn func(*View) 
 // activation and returns CodeUnavailable immediately. A maxAge <= 0 runs a
 // strong Read.
 func (n *Node) ReadStale(ctx context.Context, ref Ref, schema uint32, maxAge time.Duration, fn func(*View) ([]byte, error)) (res Result, err error) {
+	if ctx == nil || fn == nil {
+		return Result{}, invalid("nil context or callback")
+	}
 	if maxAge <= 0 {
 		return n.Read(ctx, ref, schema, fn)
 	}
@@ -416,6 +430,11 @@ func (n *Node) ReadStale(ctx context.Context, ref Ref, schema uint32, maxAge tim
 		return Result{}, newError(CodeUnavailable, "context ended waiting for read lock", err)
 	}
 	if !e.roReady(ref) {
+		if !e.mutating && e.unresolved == nil && e.db != nil && e.h != nil && !e.h.Deleted && e.h.Incarnation != ref.Incarnation {
+			rt := routeOf(e.h)
+			e.rw.RUnlock()
+			return Result{}, &Error{Code: CodeIncarnationMismatch, Route: rt, Message: "the key has another incarnation"}
+		}
 		e.rw.RUnlock()
 		if !n.hasWarmHead(ref.Key, ref.Incarnation) || !n.attachWarm(ctx, e, ref) {
 			n.refreshAsync(e, ref, maxAge)
@@ -425,6 +444,11 @@ func (n *Node) ReadStale(ctx context.Context, ref Ref, schema uint32, maxAge tim
 			return Result{}, newError(CodeUnavailable, "context ended waiting for read lock", err)
 		}
 		if !e.roReady(ref) {
+			if !e.mutating && e.unresolved == nil && e.db != nil && e.h != nil && !e.h.Deleted && e.h.Incarnation != ref.Incarnation {
+				rt := routeOf(e.h)
+				e.rw.RUnlock()
+				return Result{}, &Error{Code: CodeIncarnationMismatch, Route: rt, Message: "the key has another incarnation"}
+			}
 			e.rw.RUnlock()
 			n.refreshAsync(e, ref, maxAge)
 			return Result{}, newError(CodeUnavailable, "entity activation in progress", nil)
@@ -518,6 +542,7 @@ func (n *Node) attachWarm(ctx context.Context, e *entity, ref Ref) bool {
 		e.db.Discard()
 	}
 	e.db, e.h, e.etag, e.pages = db, &h, w.ETag, pages
+	e.unverified = true
 	e.setValid(time.Time{})
 	e.behindSince.Store(0)
 	e.bytes.Store(db.Bytes())
@@ -645,7 +670,7 @@ func (n *Node) syncFollower(ctx context.Context, e *entity, ref Ref) error {
 	// e.rw (serialized by n.recoveries). When CacheBytes headroom allows, stage
 	// CatchUp onto a copy outside e.rw and swap pointers under a sub-ms e.rw.Lock();
 	// when headroom is tight, fall back to in-place CatchUp.
-	if oldDB != nil && oldDB.Published().Sequence < cur.Sequence {
+	if oldDB != nil && oldH != nil && oldH.Incarnation == cur.Incarnation && oldDB.Published().Sequence < cur.Sequence {
 		refs := links(cur)
 		i := slices.IndexFunc(refs, func(r head.Ref) bool { return r.MaxSequence > oldDB.Published().Sequence })
 		if i > 0 && i < len(refs) {
@@ -759,6 +784,7 @@ func (n *Node) syncFollower(ctx context.Context, e *entity, ref Ref) error {
 		e.db.Discard()
 	}
 	e.db, e.h, e.etag, e.pages = db, gotH, gotTag, pages
+	e.unverified = false
 	e.behindSince.Store(0)
 	e.setValid(issued)
 	e.bytes.Store(db.Bytes())
@@ -1140,6 +1166,9 @@ func (n *Node) Update(ctx context.Context, ref Ref, req Request, fn func(*Tx) ([
 
 // Migrate moves the schema from Request.Schema to the uint32 argument.
 func (n *Node) Migrate(ctx context.Context, ref Ref, req Request, to uint32, fn func(*Tx) error) (Result, error) {
+	if ctx == nil || fn == nil {
+		return Result{}, invalid("nil context or callback")
+	}
 	if to <= req.Schema {
 		return Result{}, invalid("Migrate must raise the schema")
 	}
@@ -1148,6 +1177,9 @@ func (n *Node) Migrate(ctx context.Context, ref Ref, req Request, to uint32, fn 
 
 // mutate is Update (kind 2) and Migrate (kind 3, schema req.Schema -> to).
 func (n *Node) mutate(ctx context.Context, ref Ref, req Request, kind byte, to uint32, fn func(*Tx) ([]byte, error)) (res Result, err error) {
+	if ctx == nil || fn == nil {
+		return Result{}, invalid("nil context or callback")
+	}
 	defer func() { n.observe(ref.Key, false, res, err) }()
 	if err := checkRequest(ref.Key, req); err != nil {
 		return Result{}, err
@@ -1155,7 +1187,7 @@ func (n *Node) mutate(ctx context.Context, ref Ref, req Request, kind byte, to u
 	bound, t0 := binding(kind, req.Schema, to, req.Hash), time.Now()
 	var m *waiter
 	if kind == 2 && n.cfg.Limits.BatchMax > 1 {
-		m = &waiter{ctx: ctx, req: req, bound: bound, fn: fn, done: make(chan struct{})}
+		m = &waiter{ctx: ctx, inc: ref.Incarnation, req: req, bound: bound, fn: fn, done: make(chan struct{})}
 	}
 	e, err := n.enter(ctx, ref.Key, &req.ID, m, false)
 	if err == errServed {
@@ -1344,6 +1376,7 @@ func (n *Node) publishUpdate(ctx context.Context, e *entity, req Request, bound 
 // are final.
 type waiter struct {
 	ctx    context.Context
+	inc    head.ID
 	req    Request
 	bound  head.Digest
 	fn     func(*Tx) ([]byte, error)
@@ -1407,7 +1440,12 @@ func (n *Node) collect(e *entity) (batch []*waiter, err error) {
 			return batch, nil
 		}
 		batch = append(batch, m)
-		if m.err = m.ctx.Err(); m.err != nil { // its caller already got outcome_unknown
+		if err := m.ctx.Err(); err != nil { // its caller already got outcome_unknown
+			m.err = &Error{Code: CodeUnavailable, Operation: m.req.ID, Message: "deadline while queued", cause: err}
+			continue
+		}
+		if m.inc != e.h.Incarnation {
+			m.err = &Error{Code: CodeIncarnationMismatch, Operation: m.req.ID, Route: routeOf(e.h), Message: "the key has another incarnation"}
 			continue
 		}
 		if m.err = n.checkClock(m.ctx, m.req, false); m.err != nil {

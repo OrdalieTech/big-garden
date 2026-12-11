@@ -1306,3 +1306,105 @@ func TestReadStaleReplaceShedsIdleSiblingToStayAvailable(t *testing.T) {
 	}
 	t.Fatal("follower did not switch to inc2 after download completed")
 }
+
+// TestFollowerTakeoverThenMutateNilPages verifies that a follower whose e.pages
+// was cleared (e.g. after observing a snapshot on another node) does not panic
+// in owned() when taking over and mutating.
+func TestFollowerTakeoverThenMutateNilPages(t *testing.T) {
+	st := newStore(t)
+	owner := testNode(t, st, "owner", nil)
+	follower := testNode(t, st, "follower", nil)
+	ref, _, err := owner.Create(bg, "k", newReq(t, "c0", 1), createKV)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := follower.Read(bg, ref, 1, func(v *View) ([]byte, error) { return nil, nil }); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := owner.Snapshot(bg, ref); err != nil {
+		t.Fatal(err)
+	}
+	// Follower sees the snapshot's new links (same image) -> clears e.pages.
+	if _, err := follower.Read(bg, ref, 1, func(v *View) ([]byte, error) { return nil, nil }); err != nil {
+		t.Fatal(err)
+	}
+	// Follower takes over and mutates via Write/Update: owned() parks and re-activates without nil head panic.
+	if _, err := follower.Write(bg, "k", 1, func(tx *Tx) error {
+		_, err := tx.Exec(bg, "INSERT OR REPLACE INTO kv VALUES('a', 'v2')")
+		return err
+	}); err != nil {
+		t.Fatalf("follower Write after snapshot: %v", err)
+	}
+}
+
+// TestReadStaleIncarnationMismatchAndNilCallbacks covers ReadStale returning
+// CodeIncarnationMismatch when a newer incarnation is resident, syncFollower
+// skipping cross-incarnation delta catch-up, and nil callback validation.
+func TestReadStaleIncarnationMismatchAndNilCallbacks(t *testing.T) {
+	st := newStore(t)
+	owner := testNode(t, st, "owner", nil)
+	follower := testNode(t, st, "follower", nil)
+	r1, err := owner.Write(bg, "k", 1, func(tx *Tx) error {
+		_, err := tx.Exec(bg, "CREATE TABLE kv(k TEXT PRIMARY KEY, v TEXT); INSERT INTO kv VALUES('a','inc1')")
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref1 := Ref{Key: "k", Incarnation: r1.Version.Incarnation}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := follower.ReadKey(bg, "k", 1, 20*time.Millisecond, func(v *View) error { return nil }); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("follower never activated inc1")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := owner.Remove(bg, "k"); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 3 {
+		if _, err := owner.Write(bg, "k", 1, func(tx *Tx) error {
+			if _, err := tx.Exec(bg, "CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT)"); err != nil {
+				return err
+			}
+			_, err := tx.Exec(bg, "INSERT OR REPLACE INTO kv VALUES('a', ?)", fmt.Sprintf("inc2-%d", i))
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	time.Sleep(35 * time.Millisecond)
+	deadline = time.Now().Add(5 * time.Second)
+	for {
+		var got string
+		_, err := follower.ReadKey(bg, "k", 1, 20*time.Millisecond, func(v *View) error {
+			return v.QueryRow(bg, "SELECT v FROM kv WHERE k='a'", nil, &got)
+		})
+		if err == nil && got == "inc2-2" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("follower never reached inc2-2 (got=%q err=%v)", got, err)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	_, err = follower.ReadStale(bg, ref1, 1, 20*time.Millisecond, func(v *View) ([]byte, error) { return nil, nil })
+	wantCode(t, err, CodeIncarnationMismatch)
+
+	// Nil callbacks must return CodeInvalidArgument instead of panicking.
+	_, err = owner.Write(bg, "k", 1, nil)
+	wantCode(t, err, CodeInvalidArgument)
+	_, err = owner.ReadKey(bg, "k", 1, 0, nil)
+	wantCode(t, err, CodeInvalidArgument)
+	_, err = owner.Read(bg, ref1, 1, nil)
+	wantCode(t, err, CodeInvalidArgument)
+	_, err = owner.ReadStale(bg, ref1, 1, time.Minute, nil)
+	wantCode(t, err, CodeInvalidArgument)
+	_, err = owner.Update(bg, ref1, newReq(t, "nil-cb", 1), nil)
+	wantCode(t, err, CodeInvalidArgument)
+	_, err = owner.Migrate(bg, ref1, newReq(t, "nil-mig", 1), 2, nil)
+	wantCode(t, err, CodeInvalidArgument)
+}

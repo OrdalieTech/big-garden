@@ -351,7 +351,9 @@ func (s *S3) PutFile(ctx context.Context, key string, body io.ReaderAt, size int
 	}
 	var up *s3.CreateMultipartUploadOutput
 	if err := retry(ctx, func() (err error) {
-		up, err = s.client.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{Bucket: &s.bucket, Key: k,
+		actx, cancel := context.WithTimeout(ctx, s.attempt)
+		defer cancel()
+		up, err = s.client.CreateMultipartUpload(actx, &s3.CreateMultipartUploadInput{Bucket: &s.bucket, Key: k,
 			ChecksumAlgorithm: types.ChecksumAlgorithmSha256}, s.once)
 		return s.done(opPut, 0, 0, classify("put", key, err))
 	}); err != nil {
@@ -394,7 +396,9 @@ func (s *S3) PutFile(ctx context.Context, key string, body io.ReaderAt, size int
 	if err := errors.Join(errs...); err != nil {
 		return err
 	}
-	_, err := s.client.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{Bucket: &s.bucket, Key: k, UploadId: up.UploadId,
+	cctx, ccancel := context.WithTimeout(ctx, s.attempt)
+	defer ccancel()
+	_, err := s.client.CompleteMultipartUpload(cctx, &s3.CompleteMultipartUploadInput{Bucket: &s.bucket, Key: k, UploadId: up.UploadId,
 		MultipartUpload: &types.CompletedMultipartUpload{Parts: parts}}, s.once) // not retried: a lost reply is Unknown
 	complete = err == nil
 	return s.done(opPut, 0, 0, classify("put", key, err))
@@ -402,11 +406,13 @@ func (s *S3) PutFile(ctx context.Context, key string, body io.ReaderAt, size int
 
 func (s *S3) Copy(ctx context.Context, from, to string) error {
 	return retry(ctx, func() error {
+		actx, cancel := s.sized(ctx, PartBytes)
+		defer cancel()
 		src := strings.Split(s.bucket+"/"+s.prefix+from, "/")
 		for i := range src {
 			src[i] = url.PathEscape(src[i])
 		}
-		_, err := s.client.CopyObject(ctx, &s3.CopyObjectInput{Bucket: &s.bucket, Key: aws.String(s.prefix + to),
+		_, err := s.client.CopyObject(actx, &s3.CopyObjectInput{Bucket: &s.bucket, Key: aws.String(s.prefix + to),
 			CopySource: aws.String(strings.Join(src, "/"))}, s.once)
 		return s.done(opPut, 0, 0, classify("get", to, err)) // "get": a missing source is NotFound
 	})

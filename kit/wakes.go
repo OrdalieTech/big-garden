@@ -58,13 +58,16 @@ func stamp(ts ...int64) []byte {
 // each successful wake's key and result after Run recorded it; it must not
 // block (hand the work to a pool of the caller's).
 func NewWakes(r *Router, shards int, h func(tx *garden.Tx, now time.Time) (next time.Time, result []byte, err error), done func(key string, result []byte)) *Wakes {
+	if shards < 1 {
+		shards = 1
+	}
 	w := &Wakes{r: r, shards: shards, op: "kit.wakes.wake", done: done}
 	r.Handle(initOp, func(tx *garden.Tx, _ []byte) ([]byte, error) {
 		_, err := tx.Exec(context.Background(), "CREATE TABLE "+wakeTable+"(key TEXT PRIMARY KEY, due INTEGER NOT NULL, armed INTEGER NOT NULL) STRICT")
 		return nil, err
 	})
 	r.Handle(armOp, func(tx *garden.Tx, in []byte) ([]byte, error) { // in: due, armed at, key
-		_, err := tx.Exec(context.Background(), "INSERT INTO "+wakeTable+" VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET due = min(due, excluded.due), armed = excluded.armed",
+		_, err := tx.Exec(context.Background(), "INSERT INTO "+wakeTable+" VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET due = min(due, excluded.due), armed = max(armed, excluded.armed)",
 			string(in[16:]), ms(in), ms(in[8:]))
 		return nil, err
 	})

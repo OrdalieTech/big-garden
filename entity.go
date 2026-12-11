@@ -35,6 +35,7 @@ type entity struct {
 	pages       []uint32
 	snap        *snapJob // an off-mutex snapshot in flight (D35), under mu
 	mutating    bool     // under rw: local SQLite mutation in flight
+	unverified  bool     // under mu: db attached from warm tier without full checksum scan
 	qmu         sync.Mutex
 	queue       []*waiter    // Updates waiting on mu that a batch may take (PROTOCOL §6 Batches)
 	used        time.Time    // last admission: cache policy only (ResidentEntities, IdleTimeout)
@@ -205,6 +206,7 @@ func (e *entity) clear() {
 
 func (e *entity) clearLocked() {
 	e.db, e.h, e.etag, e.pages = nil, nil, "", nil
+	e.unverified = false
 	e.validUnix.Store(0)
 	e.behindSince.Store(0)
 	e.bytes.Store(0)
@@ -545,6 +547,7 @@ func (n *Node) activateMode(ctx context.Context, e *entity, h *head.Head, etag s
 		e.db.Discard()
 	}
 	e.db, e.h, e.etag, e.pages = db, cur, curTag, pages
+	e.unverified = false
 	if curTag != etag {
 		e.setValid(curIssued)
 	}
