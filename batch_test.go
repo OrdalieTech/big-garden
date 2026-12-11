@@ -391,3 +391,91 @@ func TestBatchHotLedger(t *testing.T) {
 	n.Close(bg)
 	l.verify(t, mem, "a")
 }
+
+// TestBatchRejectsWrongIncarnation verifies that a queued Update carrying a
+// stale or wrong Ref.Incarnation cannot ride a live incarnation's batch and
+// instead receives CodeIncarnationMismatch.
+func TestBatchRejectsWrongIncarnation(t *testing.T) {
+	st := newStore(t)
+	n := testNode(t, st, "a", func(l *Limits) { l.BatchMax = 16 })
+	ref, _, err := n.Create(bg, "k", newReq(t, "c1", 1), createKV)
+	if err != nil {
+		t.Fatal(err)
+	}
+	staleRef := Ref{Key: "k", Incarnation: [16]byte{0xde, 0xad}}
+	entered, release := make(chan struct{}), make(chan struct{})
+	var leaderErr, staleErr error
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		_, leaderErr = n.Update(bg, ref, newReq(t, "leader", 1), func(tx *Tx) ([]byte, error) {
+			close(entered)
+			<-release
+			return put("leader", "ok")(tx)
+		})
+	})
+	<-entered
+	wg.Go(func() {
+		_, staleErr = n.Update(bg, staleRef, newReq(t, "stale", 1), put("stale", "bad"))
+	})
+	// Wait until the stale Update is queued behind the leader.
+	e, err := n.entity("k")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer n.drop(e)
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); {
+		e.qmu.Lock()
+		ql := len(e.queue)
+		e.qmu.Unlock()
+		if ql > 0 {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	close(release)
+	wg.Wait()
+	if leaderErr != nil {
+		t.Fatalf("leader failed: %v", leaderErr)
+	}
+	wantCode(t, staleErr, CodeIncarnationMismatch)
+	if got := readAll(t, n, ref); got["stale"] != "" || got["leader"] != "ok" {
+		t.Fatalf("stale incarnation mutated live entity: %+v", got)
+	}
+}
+
+// TestBatchCanceledMemberTypedError verifies that a queued batch member whose
+// context expired before collect runs its callback receives a typed *Error
+// wrapping the context error rather than an untyped context error.
+func TestBatchCanceledMemberTypedError(t *testing.T) {
+	st := newStore(t)
+	n := testNode(t, st, "a", func(l *Limits) { l.BatchMax = 16 })
+	ref, _, err := n.Create(bg, "k", newReq(t, "c1", 1), createKV)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entered, release := make(chan struct{}), make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		_, _ = n.Update(bg, ref, newReq(t, "leader", 1), func(tx *Tx) ([]byte, error) {
+			close(entered)
+			<-release
+			return put("leader", "ok")(tx)
+		})
+	})
+	<-entered
+	cctx, cancel := context.WithTimeout(bg, 15*time.Millisecond)
+	defer cancel()
+	var memberErr error
+	wg.Go(func() {
+		_, memberErr = n.Update(cctx, ref, newReq(t, "member", 1), put("member", "val"))
+	})
+	time.Sleep(5 * time.Millisecond)
+	close(release)
+	wg.Wait()
+	if memberErr != nil {
+		var ge *Error
+		if !errors.As(memberErr, &ge) {
+			t.Fatalf("expected typed *garden.Error, got %T: %v", memberErr, memberErr)
+		}
+	}
+}

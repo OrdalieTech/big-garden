@@ -353,3 +353,58 @@ func TestWarmKeepsFileOnStoreError(t *testing.T) {
 		t.Fatalf("want a catch-up after the store recovered: %+v", s)
 	}
 }
+
+// TestWarmAttachCorruptDoesNotPoisonS3 verifies that a warm file corrupted on
+// disk (e.g. a torn OS crash write) attached via ReadStale is verified before
+// any strong Read or Update, falling back to cold restore instead of computing
+// a corrupted rolling checksum and poisoning S3.
+func TestWarmAttachCorruptDoesNotPoisonS3(t *testing.T) {
+	mem := storetest.NewMem()
+	dir := t.TempDir()
+	a := warmNode(t, mem, "a", dir, nil)
+	ref, _, err := a.Create(bg, "k", newReq(t, "c0", 1), createKV)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Update(bg, ref, newReq(t, "u0", 1), put("k0", strings.Repeat("x", 500))); err != nil {
+		t.Fatal(err)
+	}
+	a.Close(bg)
+
+	// Corrupt a data page in the warm file without touching _state_meta.
+	files, _ := filepath.Glob(filepath.Join(dir, "warm", "*", "*.db"))
+	if len(files) != 1 {
+		t.Fatalf("warm files: %v", files)
+	}
+	f, err := os.OpenFile(files[0], os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var b [1]byte
+	if _, err := f.ReadAt(b[:], 3*4096+100); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	b[0] ^= 0xff
+	if _, err := f.WriteAt(b[:], 3*4096+100); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	f.Close()
+
+	a2 := warmNode(t, mem, "a", dir, nil)
+	if _, err := a2.ReadStale(bg, ref, 1, 5*time.Second, func(v *View) ([]byte, error) { return nil, nil }); err != nil {
+		t.Fatalf("ReadStale attach warm: %v", err)
+	}
+	if _, err := a2.Update(bg, ref, newReq(t, "u1", 1), put("k0", strings.Repeat("y", 500))); err != nil {
+		t.Fatalf("Update after corrupt warm attach: %v", err)
+	}
+	a2.Close(bg)
+
+	// A cold node must restore cleanly from S3 with no corruption.
+	cold := warmNode(t, mem, "cold", t.TempDir(), nil)
+	got := readAll(t, cold, ref)
+	if got["k0"] != strings.Repeat("y", 500) {
+		t.Fatalf("cold restore got %q", got["k0"])
+	}
+}

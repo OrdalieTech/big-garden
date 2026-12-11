@@ -235,3 +235,17 @@ func BenchmarkDot384(b *testing.B) {
 		st.QueryRow(blob(x), blob(y)).Scan(&d)
 	}
 }
+
+func TestQuantizeNonMultipleOf32(t *testing.T) {
+	for _, n := range []int{0, 1, 3, 4, 8, 16, 28, 32, 36, 64, 68} {
+		v := make([]byte, n)
+		for i := 0; i+4 <= n; i += 4 {
+			binary.LittleEndian.PutUint32(v[i:], math.Float32bits(1))
+		}
+		q := vec.Quantize(v)
+		wantLen := (n/4 + 7) / 8
+		if len(q) != wantLen {
+			t.Fatalf("Quantize(len=%d) = %d bytes, want %d", n, len(q), wantLen)
+		}
+	}
+}

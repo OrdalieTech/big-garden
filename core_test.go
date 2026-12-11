@@ -1200,6 +1200,7 @@ func TestDeadlineEndsWaiting(t *testing.T) {
 	req := newReq(t, "stuck", 1)
 	_, err := n.Update(bg, ref, req, put("b", "2"))
 	wantCode(t, err, CodeOutcomeUnknown)
+	n.wg.Wait()
 	n.cfg.Limits.CommitTimeout = 5 * time.Second
 	short := func() (time.Duration, error) {
 		ctx, cancel := context.WithTimeout(bg, 50*time.Millisecond)
@@ -1532,6 +1533,7 @@ func TestCloseHonorsContext(t *testing.T) {
 	req := newReq(t, "stuck", 1)
 	_, err := n.Update(bg, ref, req, put("b", "2"))
 	wantCode(t, err, CodeOutcomeUnknown)
+	n.wg.Wait()
 	n.cfg.Limits.CommitTimeout = 5 * time.Second
 	held := make(chan struct{})
 	go func() { // a long settle holds the entity mutex

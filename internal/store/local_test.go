@@ -72,3 +72,22 @@ func TestLocalStore(t *testing.T) {
 		t.Fatalf("delete absent: %v", err)
 	}
 }
+
+func TestLocalPutFilePrecondition(t *testing.T) {
+	st, err := NewLocal(t.TempDir(), "ns")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	d1, d2 := []byte("first"), []byte("second")
+	if err := st.PutFile(ctx, "a/imm", bytes.NewReader(d1), int64(len(d1)), sha256.Sum256(d1)); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutFile(ctx, "a/imm", bytes.NewReader(d2), int64(len(d2)), sha256.Sum256(d2)); OutcomeOf(err) != PreconditionFailed {
+		t.Fatalf("duplicate PutFile = %v, want PreconditionFailed", err)
+	}
+	got, err := st.Get(ctx, "a/imm", "", 1024)
+	if err != nil || !bytes.Equal(got.Body, d1) {
+		t.Fatalf("existing file overwritten: got %q err %v", got.Body, err)
+	}
+}

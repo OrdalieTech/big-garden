@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"io"
+	"math"
 	mrand "math/rand/v2"
 	"strconv"
 	"testing"
@@ -145,5 +146,76 @@ func BenchmarkSealed(b *testing.B) {
 		io.Copy(io.Discard, r)
 		r.Close()
 		mem.Delete(context.Background(), k)
+	}
+}
+
+// TestSealedZeroByteAndEdgeAuth verifies that 0-byte sealed objects still
+// authenticate their GCM tag on both Get and Open, trailing bytes and forged
+// high-bit lengths are rejected, negative offsets fail, and off+n overflow
+// does not panic.
+func TestSealedZeroByteAndEdgeAuth(t *testing.T) {
+	ctx := context.Background()
+	mem, s, _ := sealedPair(t)
+	other, err := store.Sealed(mem, bytes.Repeat([]byte{9}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		size int
+	}{{"empty", 0}, {"small", 100}} {
+		key := "entities/x/objects/edge/" + tc.name
+		body := make([]byte, tc.size)
+		rand.Read(body)
+		if err := s.PutImmutable(ctx, key, body); err != nil {
+			t.Fatal(err)
+		}
+		orig, _ := mem.Peek(key)
+		checkRejected := func(label string, st store.Store, data []byte) {
+			t.Helper()
+			k := key + "-" + label
+			if data != nil {
+				if err := mem.PutImmutable(ctx, k, data); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				k = key
+			}
+			if _, err := st.Get(ctx, k, "", int64(tc.size)+1024); err == nil {
+				t.Fatalf("%s/%s: Get accepted forged object", tc.name, label)
+			}
+			if rc, err := st.Open(ctx, k, 0, max(1, int64(tc.size))); err == nil {
+				_, rerr := io.ReadAll(rc)
+				rc.Close()
+				if rerr == nil {
+					t.Fatalf("%s/%s: Open accepted forged object", tc.name, label)
+				}
+			}
+		}
+		checkRejected("wrong_key", other, nil)
+		for _, mut := range []struct {
+			name string
+			fn   func([]byte) []byte
+		}{
+			{"flip_magic", func(b []byte) []byte { b[0] ^= 1; return b }},
+			{"flip_len_high", func(b []byte) []byte { b[20] |= 0x80; return b }},
+			{"flip_tag", func(b []byte) []byte { b[len(b)-1] ^= 0xff; return b }},
+			{"truncate", func(b []byte) []byte { return b[:len(b)-1] }},
+			{"trailing", func(b []byte) []byte { return append(b, 0xaa) }},
+		} {
+			checkRejected(mut.name, s, mut.fn(bytes.Clone(orig.Body)))
+		}
+		// Negative offset must fail cleanly.
+		if rc, err := s.Open(ctx, key, -1, 1); err == nil {
+			rc.Close()
+			t.Fatalf("%s: Open accepted negative offset", tc.name)
+		}
+		// off + MaxInt64 must not overflow or panic.
+		if tc.size > 50 {
+			got, err := readRange(t, s, key, 50, math.MaxInt64)
+			if err != nil || !bytes.Equal(got, body[50:]) {
+				t.Fatalf("%s: Open(50, MaxInt64) = %d bytes, %v", tc.name, len(got), err)
+			}
+		}
 	}
 }

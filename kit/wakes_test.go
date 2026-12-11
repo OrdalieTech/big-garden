@@ -219,3 +219,13 @@ func TestWakesResultAndBackoff(t *testing.T) {
 		t.Fatalf("the failing handler ran %d times in 25 ticks", n)
 	}
 }
+
+func TestWakesZeroShardsClampsToOne(t *testing.T) {
+	c := newLocalCluster(t, "a")
+	w := NewWakes(c.routers["a"], 0, func(tx *garden.Tx, now time.Time) (time.Time, []byte, error) {
+		return time.Time{}, nil, nil
+	}, nil)
+	if err := w.Arm(bg, "k0", time.Now()); err != nil {
+		t.Fatalf("Arm with shards=0 failed: %v", err)
+	}
+}

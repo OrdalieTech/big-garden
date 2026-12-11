@@ -120,6 +120,7 @@ func (r *Router) mutate(ctx context.Context, c Call, body io.ReadSeeker) (garden
 			return garden.Result{}, garden.Ref{}, rerr
 		}
 		var rep Reply
+		var ferr error
 		var in io.Reader
 		if body != nil {
 			if _, serr := body.Seek(0, io.SeekStart); serr != nil { // keeps an earlier outcome_unknown
@@ -131,13 +132,13 @@ func (r *Router) mutate(ctx context.Context, c Call, body io.ReadSeeker) (garden
 		case target == r.n.Owner().NodeID:
 			rep = r.run(ctx, c, rt, in)
 		case body == nil:
-			rep, err = r.t.Forward(ctx, target, c)
+			rep, ferr = r.t.Forward(ctx, target, c)
 		default:
-			rep, err = r.t.ForwardFile(ctx, target, c, body)
+			rep, ferr = r.t.ForwardFile(ctx, target, c, body)
 		}
-		if err != nil {
+		if ferr != nil {
 			r.forget(c.Key)
-			err = &garden.Error{Code: garden.CodeOutcomeUnknown, Operation: c.Req.ID, Message: "kit: forwarding failed: " + err.Error()}
+			err = &garden.Error{Code: garden.CodeOutcomeUnknown, Operation: c.Req.ID, Message: "kit: forwarding failed: " + ferr.Error()}
 			continue
 		}
 		switch {

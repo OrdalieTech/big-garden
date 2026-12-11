@@ -296,3 +296,63 @@ func TestRouterFileLossIsUnknown(t *testing.T) {
 		t.Fatalf("got %v, want outcome_unknown for the request", err)
 	}
 }
+
+func newLocalCluster(t *testing.T, ids ...string) *cluster {
+	t.Helper()
+	storeDir := t.TempDir()
+	c := &cluster{members: ids, routers: map[string]*Router{}, down: map[string]bool{}}
+	for _, id := range ids {
+		n, err := garden.Open(bg, garden.Config{
+			LocalDir: storeDir, Prefix: "ns", NodeID: id, CacheDir: t.TempDir(),
+			Limits: garden.Limits{EntityBytes: 1 << 20, CacheBytes: 4 << 20, Recoveries: 1},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = n.Close(bg) })
+		r := NewRouter(n, c, c)
+		r.Handle("create", func(tx *garden.Tx, _ []byte) ([]byte, error) {
+			_, err := tx.Exec(bg, "CREATE TABLE counter(n INTEGER NOT NULL); INSERT INTO counter VALUES (0)")
+			return nil, err
+		})
+		r.Handle("incr", func(tx *garden.Tx, _ []byte) ([]byte, error) {
+			if _, err := tx.Exec(bg, "UPDATE counter SET n = n + 1"); err != nil {
+				return nil, err
+			}
+			var v int
+			err := tx.Query(bg, "SELECT n FROM counter", nil, func(r *sql.Rows) error { r.Next(); return r.Scan(&v) })
+			return []byte(strconv.Itoa(v)), err
+		})
+		c.routers[id] = r
+	}
+	return c
+}
+
+// TestRouterLocalRetryAfterNotOwner verifies that when a forwarded attempt
+// returns not_owner naming this Node, the subsequent local attempt clears the
+// prior error and returns the local commit result instead of looping as
+// "kit: forwarding failed".
+func TestRouterLocalRetryAfterNotOwner(t *testing.T) {
+	c := newLocalCluster(t, "a", "b")
+	key := "local-retry"
+	if _, _, err := c.routers["a"].Mutate(bg, Call{Op: "create", Key: key, Req: req(t, "create"), Create: true}); err != nil {
+		t.Fatal(err)
+	}
+	// Warm both routers' cached owner, then move ownership directly to the non-owner.
+	pref, _ := garden.Preferred(key, c.Members())
+	other := map[string]string{"a": "b", "b": "a"}[pref]
+	if _, _, err := c.routers[other].Mutate(bg, Call{Op: "incr", Key: key, Req: req(t, "warm")}); err != nil {
+		t.Fatal(err)
+	}
+	rt, err := c.routers[other].n.Resolve(bg, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.routers[other].n.Takeover(bg, rt); err != nil {
+		t.Fatal(err)
+	}
+	// Mutate on other: attempt 0 forwards to pref (not_owner -> other), attempt 1 runs locally on other and must succeed!
+	if _, _, err := c.routers[other].Mutate(bg, Call{Op: "incr", Key: key, Req: req(t, "local")}); err != nil {
+		t.Fatalf("local retry after not_owner failed: %v", err)
+	}
+}

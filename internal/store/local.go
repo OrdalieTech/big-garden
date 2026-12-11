@@ -245,6 +245,11 @@ func (l *Local) PutFile(ctx context.Context, key string, body io.ReaderAt, size 
 		return l.done(opPut, n, 0, &Error{Outcome: Unknown, Op: "put", Key: key, Err: err})
 	}
 	err = l.withLock(func() error {
+		if _, ok, err := l.readETag(p); err != nil {
+			return &Error{Outcome: Unknown, Op: "put", Key: key, Err: err}
+		} else if ok {
+			return failed("put", key, PreconditionFailed, "precondition failed")
+		}
 		if err := os.Rename(tmpName, p); err != nil {
 			return &Error{Outcome: Unknown, Op: "put", Key: key, Err: err}
 		}
