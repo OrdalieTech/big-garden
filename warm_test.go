@@ -3,6 +3,7 @@ package garden
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -406,5 +407,55 @@ func TestWarmAttachCorruptDoesNotPoisonS3(t *testing.T) {
 	got := readAll(t, cold, ref)
 	if got["k0"] != strings.Repeat("y", 500) {
 		t.Fatalf("cold restore got %q", got["k0"])
+	}
+}
+
+// TestWarmHintDamagedHeadDoesNotPoisonS3 verifies that a warm sidecar with a
+// tampered Head.Snapshot.Key (keeping the real ETag) cannot bypass head
+// validation via 304 and poison S3 on a subsequent implicit takeover/Update.
+func TestWarmHintDamagedHeadDoesNotPoisonS3(t *testing.T) {
+	mem := storetest.NewMem()
+	dir := t.TempDir()
+	a := warmNode(t, mem, "a", dir, nil)
+	ref, _, err := a.Create(bg, "k", newReq(t, "c0", 1), createKV)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Update(bg, ref, newReq(t, "u0", 1), put("k0", "v0")); err != nil {
+		t.Fatal(err)
+	}
+	a.Close(bg)
+
+	// Tamper with Snapshot.Key inside the warm .json hint while keeping ETag intact.
+	hints, _ := filepath.Glob(filepath.Join(dir, "warm", "*", "*.json"))
+	if len(hints) != 1 {
+		t.Fatalf("warm hints: %v", hints)
+	}
+	raw, err := os.ReadFile(hints[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var w warmFile
+	if err := json.Unmarshal(raw, &w); err != nil {
+		t.Fatal(err)
+	}
+	w.Head.Snapshot.Key = head.ObjectKey("k", w.Head.Incarnation, 0, head.NewID(), w.Head.Snapshot.SHA256)
+	b, _ := json.Marshal(w)
+	if err := os.WriteFile(hints[0], b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	a2 := warmNode(t, mem, "a", dir, nil)
+	if _, err := a2.ReadStale(bg, ref, 1, 5*time.Second, func(v *View) ([]byte, error) { return nil, nil }); err != nil {
+		t.Fatalf("ReadStale attach warm: %v", err)
+	}
+	if _, err := a2.Update(bg, ref, newReq(t, "u1", 1), put("k0", "v1")); err != nil {
+		t.Fatalf("Update after tampered warm hint: %v", err)
+	}
+	a2.Close(bg)
+
+	cold := warmNode(t, mem, "cold", t.TempDir(), nil)
+	if got := readAll(t, cold, ref); got["k0"] != "v1" {
+		t.Fatalf("cold restore got %q, want v1", got["k0"])
 	}
 }

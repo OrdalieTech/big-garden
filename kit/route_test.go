@@ -356,3 +356,41 @@ func TestRouterLocalRetryAfterNotOwner(t *testing.T) {
 		t.Fatalf("local retry after not_owner failed: %v", err)
 	}
 }
+
+// TestRouterStaleCachePingPongAndEmptyCallbackErr verifies that two routers
+// with mutually stale caches do not ping-pong not_owner forever, and that a
+// handler returning errors.New("") is reported as an error rather than success.
+func TestRouterStaleCachePingPongAndEmptyCallbackErr(t *testing.T) {
+	c := newLocalCluster(t, "a", "b")
+	for _, r := range c.routers {
+		r.Handle("empty_err", func(tx *garden.Tx, _ []byte) ([]byte, error) {
+			return nil, errors.New("")
+		})
+	}
+	key := "pingpong"
+	if _, _, err := c.routers["a"].Mutate(bg, Call{Op: "create", Key: key, Req: req(t, "c0"), Create: true}); err != nil {
+		t.Fatal(err)
+	}
+	// Warm both caches with current owner, then move ownership directly to the other node.
+	pref, _ := garden.Preferred(key, c.Members())
+	other := map[string]string{"a": "b", "b": "a"}[pref]
+	if _, _, err := c.routers[other].Mutate(bg, Call{Op: "incr", Key: key, Req: req(t, "w1")}); err != nil {
+		t.Fatal(err)
+	}
+	rt, err := c.routers[other].n.Resolve(bg, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.routers[other].n.Takeover(bg, rt); err != nil {
+		t.Fatal(err)
+	}
+	// Now pref's cache still points to pref, other's cache still points to pref:
+	// pref tries locally -> not_owner(other), forwards to other -> other must refresh its stale cache and run!
+	if _, _, err := c.routers[pref].Mutate(bg, Call{Op: "incr", Key: key, Req: req(t, "p1")}); err != nil {
+		t.Fatalf("stale cache ping-pong failed: %v", err)
+	}
+	// Handler returning errors.New("") must return an error, never nil.
+	if _, _, err := c.routers[pref].Mutate(bg, Call{Op: "empty_err", Key: key, Req: req(t, "e1")}); err == nil {
+		t.Fatal("empty callback error returned nil")
+	}
+}

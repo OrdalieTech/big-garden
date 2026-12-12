@@ -74,11 +74,26 @@ func Backup(ctx context.Context, n *garden.Node, w io.Writer) (int, error) {
 // already exists there is skipped, so a Restore retried after a failure
 // goes on where it stopped. It returns the number of entities imported.
 func Restore(ctx context.Context, n *garden.Node, r io.Reader) (int, error) {
-	tr := tar.NewReader(r)
+	cr := &countedReader{r: r}
+	tr := tar.NewReader(cr)
+	spool, err := os.CreateTemp("", "garden-restore-*")
+	if err != nil {
+		return 0, err
+	}
+	defer os.Remove(spool.Name())
+	defer spool.Close()
 	count := 0
+	var afterLast int64
 	for {
 		hdr, err := tr.Next()
 		if err == io.EOF {
+			if cr.n < afterLast+1024 {
+				return count, errors.New("kit: truncated backup archive (missing end-of-archive blocks)")
+			}
+			rest, rerr := io.ReadAll(io.LimitReader(r, 1<<20+1))
+			if rerr != nil || len(rest) > 1<<20 || bytes.ContainsFunc(rest, func(c rune) bool { return c != 0 }) {
+				return count, errors.New("kit: trailing data after backup archive")
+			}
 			return count, nil
 		}
 		if err != nil {
@@ -89,34 +104,62 @@ func Restore(ctx context.Context, n *garden.Node, r io.Reader) (int, error) {
 		if !ok || err != nil {
 			return count, errors.New("kit: not a Backup member: " + hdr.Name)
 		}
-		archive, err := io.ReadAll(tr)
-		if err != nil {
-			return count, err
-		}
 		var ge *garden.Error
 		if _, err := n.Resolve(ctx, string(key)); err == nil {
+			if _, derr := io.Copy(io.Discard, tr); derr != nil {
+				return count, derr
+			}
+			afterLast = (cr.n + 511) &^ 511
 			continue // imported by an earlier attempt
 		} else if !errors.As(err, &ge) || ge.Code != garden.CodeNotFound {
 			return count, err
 		}
-		req := garden.Request{Hash: sha256.Sum256(archive)}
-		if req.Schema, err = archiveSchema(archive); err != nil {
+		if _, err := spool.Seek(0, io.SeekStart); err != nil {
+			return count, err
+		}
+		if err := spool.Truncate(0); err != nil {
+			return count, err
+		}
+		h := sha256.New()
+		if _, err := io.Copy(io.MultiWriter(spool, h), tr); err != nil {
+			return count, err
+		}
+		afterLast = (cr.n + 511) &^ 511
+		if _, err := spool.Seek(0, io.SeekStart); err != nil {
+			return count, err
+		}
+		req := garden.Request{Hash: [32]byte(h.Sum(nil))}
+		if req.Schema, err = archiveSchema(spool); err != nil {
+			return count, err
+		}
+		if _, err := spool.Seek(0, io.SeekStart); err != nil {
 			return count, err
 		}
 		if req.ID, err = garden.NewMutationID(time.Now()); err != nil {
 			return count, err
 		}
-		if _, _, err = n.Import(ctx, string(key), req, bytes.NewReader(archive)); err != nil {
+		if _, _, err = n.Import(ctx, string(key), req, spool); err != nil {
 			return count, err
 		}
 		count++
 	}
 }
 
+type countedReader struct {
+	r io.Reader
+	n int64
+}
+
+func (c *countedReader) Read(p []byte) (int, error) {
+	k, err := c.r.Read(p)
+	c.n += int64(k)
+	return k, err
+}
+
 // archiveSchema reads the schema from an Export archive's manifest.json
 // (PROTOCOL §11), which Import checks against the request.
-func archiveSchema(archive []byte) (uint32, error) {
-	tr := tar.NewReader(bytes.NewReader(archive))
+func archiveSchema(r io.Reader) (uint32, error) {
+	tr := tar.NewReader(r)
 	hdr, err := tr.Next()
 	if err != nil || hdr.Name != "manifest.json" {
 		return 0, errors.New("kit: an Export archive starts with manifest.json")

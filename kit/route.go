@@ -105,26 +105,36 @@ func (r *Router) MutateFile(ctx context.Context, c Call, body io.ReadSeeker) (ga
 	return r.mutate(ctx, c, body)
 }
 
+type handlerError struct{ err error }
+
+func (e *handlerError) Error() string { return e.err.Error() }
+
 func (r *Router) mutate(ctx context.Context, c Call, body io.ReadSeeker) (garden.Result, garden.Ref, error) {
-	var err error
+	var err, unknown error
+	joinUnknown := func(e error) error {
+		if unknown != nil && e != unknown {
+			return errors.Join(unknown, e)
+		}
+		return e
+	}
 	for try := range attempts {
 		if try > 0 {
 			select { // full jitter, 50 ms doubling
 			case <-time.After(rand.N(50 * time.Millisecond << try)):
 			case <-ctx.Done():
-				return garden.Result{}, garden.Ref{}, ctx.Err()
+				return garden.Result{}, garden.Ref{}, joinUnknown(ctx.Err())
 			}
 		}
 		target, rt, rerr := r.target(ctx, c)
 		if rerr != nil {
-			return garden.Result{}, garden.Ref{}, rerr
+			return garden.Result{}, garden.Ref{}, joinUnknown(rerr)
 		}
 		var rep Reply
 		var ferr error
 		var in io.Reader
 		if body != nil {
 			if _, serr := body.Seek(0, io.SeekStart); serr != nil { // keeps an earlier outcome_unknown
-				return garden.Result{}, garden.Ref{}, errors.Join(err, serr)
+				return garden.Result{}, garden.Ref{}, joinUnknown(errors.Join(err, serr))
 			}
 			in = body
 		}
@@ -139,6 +149,7 @@ func (r *Router) mutate(ctx context.Context, c Call, body io.ReadSeeker) (garden
 		if ferr != nil {
 			r.forget(c.Key)
 			err = &garden.Error{Code: garden.CodeOutcomeUnknown, Operation: c.Req.ID, Message: "kit: forwarding failed: " + ferr.Error()}
+			unknown = err
 			continue
 		}
 		switch {
@@ -149,12 +160,18 @@ func (r *Router) mutate(ctx context.Context, c Call, body io.ReadSeeker) (garden
 			return rep.Result, rep.Ref, nil
 		case rep.Err.Route != nil && (rep.Err.Code == garden.CodeNotOwner || rep.Err.Code == garden.CodeRouteChanged):
 			r.remember(c.Key, *rep.Err.Route)
+		case rep.Err.Code == garden.CodeIncarnationMismatch || rep.Err.Code == garden.CodeNotFound:
+			r.forget(c.Key)
+			return garden.Result{}, garden.Ref{}, rep.Err
 		case rep.Err.Code != garden.CodeOutcomeUnknown && rep.Err.Code != garden.CodeUnavailable:
 			return garden.Result{}, garden.Ref{}, rep.Err
 		}
+		if rep.Err.Code == garden.CodeOutcomeUnknown {
+			unknown = rep.Err
+		}
 		err = rep.Err
 	}
-	return garden.Result{}, garden.Ref{}, err
+	return garden.Result{}, garden.Ref{}, joinUnknown(err)
 }
 
 // Serve runs a Call that another Node forwarded, without forwarding it
@@ -168,6 +185,20 @@ func (r *Router) ServeFile(ctx context.Context, c Call, body io.Reader) Reply {
 
 func (r *Router) serve(ctx context.Context, c Call, body io.Reader) Reply {
 	target, rt, err := r.target(ctx, c)
+	if err == nil && !c.Create && target != r.n.Owner().NodeID {
+		// Refresh stale route before redirecting so two nodes cannot ping-pong.
+		if fresh, rerr := r.n.Resolve(ctx, c.Key); rerr == nil {
+			r.remember(c.Key, fresh)
+			rt = fresh
+			if fresh.Owner.NodeID == "" || !slices.Contains(r.m.Members(), fresh.Owner.NodeID) {
+				target, err = garden.Preferred(c.Key, r.m.Members())
+			} else {
+				target = fresh.Owner.NodeID
+			}
+		} else {
+			err = rerr
+		}
+	}
 	var ge *garden.Error
 	switch {
 	case errors.As(err, &ge):
@@ -211,9 +242,14 @@ func (r *Router) run(ctx context.Context, c Call, rt garden.Route, body io.Reade
 	if !ok {
 		return Reply{Err: &garden.Error{Code: garden.CodeUnsupported, Message: "kit: no handler for " + c.Op}}
 	}
-	var cb error
 	var b *garden.Blob
-	fn := func(tx *garden.Tx) ([]byte, error) { v, err := h(tx, c.Input, b); cb = err; return v, err }
+	fn := func(tx *garden.Tx) ([]byte, error) {
+		v, err := h(tx, c.Input, b)
+		if err != nil {
+			return v, &handlerError{err}
+		}
+		return v, nil
+	}
 	put := func(ref garden.Ref) error {
 		if body == nil {
 			return nil
@@ -250,9 +286,7 @@ func (r *Router) run(ctx context.Context, c Call, rt garden.Route, body io.Reade
 		if err == nil {
 			err = put(rt.Ref)
 		}
-		if err != nil {
-			cb = nil
-		} else {
+		if err == nil {
 			rep.Ref = rt.Ref
 			rep.Result, err = r.n.Update(ctx, rt.Ref, c.Req, fn)
 		}
@@ -260,8 +294,7 @@ func (r *Router) run(ctx context.Context, c Call, rt garden.Route, body io.Reade
 	var ge *garden.Error
 	switch {
 	case err == nil:
-	case cb != nil && errors.Is(err, cb):
-		rep.Callback = cb.Error()
+	case func() bool { he, ok := err.(*handlerError); if ok { rep.Callback = he.err.Error(); if rep.Callback == "" { rep.Callback = "callback error" } }; return ok }():
 	case errors.As(err, &ge):
 		rep.Err = ge
 	default:

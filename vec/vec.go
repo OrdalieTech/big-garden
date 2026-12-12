@@ -81,13 +81,16 @@ func f32(args []driver.Value) (driver.Value, error) {
 	case nil:
 		return nil, nil
 	case string:
-		var fs []float32
+		var fs []*float32
 		if err := json.Unmarshal([]byte(v), &fs); err != nil || len(fs) == 0 {
 			return nil, fmt.Errorf("vec: want a JSON array of numbers: %v", err)
 		}
 		b := make([]byte, 4*len(fs))
-		for i, f := range fs {
-			binary.LittleEndian.PutUint32(b[4*i:], math.Float32bits(f))
+		for i, fp := range fs {
+			if fp == nil {
+				return nil, errors.New("vec: JSON array element must not be null")
+			}
+			binary.LittleEndian.PutUint32(b[4*i:], math.Float32bits(*fp))
 		}
 		return b, nil
 	default:
@@ -238,6 +241,13 @@ func distance(a, b []byte) int {
 func Nearest(packed, q []byte, k int) []int {
 	if len(q) == 0 || k <= 0 {
 		return nil
+	}
+	nSlots := len(packed) / len(q)
+	if nSlots == 0 {
+		return nil
+	}
+	if k > nSlots {
+		k = nSlots
 	}
 	type hit struct{ slot, d int }
 	top := make([]hit, 0, k+1) // sorted by (d, slot); at most k

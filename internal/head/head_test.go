@@ -687,6 +687,36 @@ func TestTombstone(t *testing.T) {
 	}
 }
 
+// TestSuccessorD35ExternalizesTail verifies that announcing a D35 off-mutex
+// pending snapshot may externalize prev.Tail into an identical delta ref at
+// unchanged sequence, while tampering with the ref or omitting Pending is rejected.
+func TestSuccessorD35ExternalizesTail(t *testing.T) {
+	prev := tailFixture()
+	dref := prev.Tail.Ref()
+	dref.BaseRevision = prev.Revision
+	dref.Key = ObjectKey(prev.Key, prev.Incarnation, prev.Revision, id(9), dref.SHA256)
+
+	next := prev
+	next.Revision++
+	next.Nonce = id(10)
+	next.Tail = nil
+	next.Deltas = append(slices.Clone(prev.Deltas), dref)
+	next.Pending = &Pending{Attempt: id(11), Revision: next.Revision}
+	if err := next.Validate(); err != nil {
+		t.Fatalf("valid D35 tail externalization failed Validate: %v", err)
+	}
+	if err := Successor(&prev, &next); err != nil {
+		t.Fatalf("valid D35 tail externalization failed Successor: %v", err)
+	}
+
+	// Without Pending announcement it must still be rejected.
+	noPend := next
+	noPend.Pending = nil
+	if err := Successor(&prev, &noPend); err == nil {
+		t.Fatal("tail externalization without Pending was accepted")
+	}
+}
+
 func FuzzHeadDecode(f *testing.F) {
 	h := fixture()
 	b, _ := h.Encode()

@@ -97,9 +97,14 @@ type DB struct {
 
 	roMu    sync.Mutex
 	ro      *sql.DB  // concurrent read-only connection pool (opened lazily for ReadConcurrent)
-	roModes sync.Map // driver.Conn -> *atomic.Bool (true only while library runs BEGIN/ROLLBACK)
+	roModes sync.Map // driver.Conn -> *roConnState
 
 	SweepDue bool // a mutation changed files, or the epoch changed: Node.Sweep has work (D33)
+}
+
+type roConnState struct {
+	libMode atomic.Bool
+	limited atomic.Bool
 }
 
 // The library's tables (PROTOCOL §1), compared verbatim with sqlite_schema at
@@ -338,14 +343,21 @@ func (d *DB) setup(maxPages uint32) error {
 			return fmt.Errorf("engine: %s = %q, want %q", s.get, got, s.want)
 		}
 	}
+	if err := applyLimits(d.conn); err != nil {
+		return err
+	}
+	return d.setMode(library)
+}
+
+func applyLimits(conn *sql.Conn) error {
 	for id, v := range map[int]int{sqlite3.SQLITE_LIMIT_LENGTH: valueBytes,
 		sqlite3.SQLITE_LIMIT_SQL_LENGTH: valueBytes, sqlite3.SQLITE_LIMIT_ATTACHED: 0} {
-		sqlite.Limit(d.conn, id, v)
-		if got, err := sqlite.Limit(d.conn, id, -1); err != nil || got != v {
+		sqlite.Limit(conn, id, v)
+		if got, err := sqlite.Limit(conn, id, -1); err != nil || got != v {
 			return fmt.Errorf("engine: sqlite limit %d = %d, want %d: %v", id, got, v, err)
 		}
 	}
-	return d.setMode(library)
+	return nil
 }
 
 // Path returns the filesystem path of the main SQLite database file.
@@ -491,6 +503,9 @@ func (d *DB) Mutate(c Commit, fn func(*Tx) ([]byte, error)) (result []byte, seq 
 		if err := d.dropTemp(); err != nil {
 			return err
 		}
+		if err := d.schemaOwned(); err != nil {
+			return err
+		}
 		if err := d.applyFiles(tx.files, c.Fresh); err != nil {
 			return err
 		}
@@ -515,23 +530,31 @@ func (d *DB) Mutate(c Commit, fn func(*Tx) ([]byte, error)) (result []byte, seq 
 
 // schemaOwned returns ErrReserved if application SQL renamed an object into
 // a reserved name (ALTER TABLE ... RENAME TO: the authorizer never sees the
-// new name) or declared a foreign key to a reserved table (the authorizer
-// never sees REFERENCES targets), which would make the library's own
-// statements on that table fail. Names are compared in Go.
+// new name), attached a trigger or non-library index to a reserved table,
+// replaced _state_blobs with another DDL, or declared a foreign key to a
+// reserved table (the authorizer never sees REFERENCES targets). Names are
+// compared in Go.
 func (d *DB) schemaOwned() error {
-	rows, err := d.conn.QueryContext(context.Background(), `SELECT 0, name FROM sqlite_schema UNION ALL
-		SELECT 1, f."table" FROM sqlite_schema s, pragma_foreign_key_list(s.name) f WHERE s.type = 'table'`)
+	rows, err := d.conn.QueryContext(context.Background(), `SELECT 0, name, tbl_name, coalesce(sql, '') FROM sqlite_schema UNION ALL
+		SELECT 1, f."table", '', '' FROM sqlite_schema s, pragma_foreign_key_list(s.name) f WHERE s.type = 'table'`)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var fk bool
-		var n string
-		if err := rows.Scan(&fk, &n); err != nil {
+		var n, tbl, ddl string
+		if err := rows.Scan(&fk, &n, &tbl, &ddl); err != nil {
 			return err
 		}
-		if reserved(n) && (fk || !libraryObjects[n]) {
+		switch {
+		case fk && reserved(n):
+			return ErrReserved
+		case !fk && reserved(n) && !libraryObjects[n]:
+			return ErrReserved
+		case !fk && reserved(tbl) && !libraryObjects[n]:
+			return ErrReserved
+		case !fk && strings.EqualFold(n, "_state_blobs") && ddl != filesSQL:
 			return ErrReserved
 		}
 	}
@@ -591,12 +614,31 @@ func (d *DB) applyFiles(ops []fileOp, fresh func(string) bool) error {
 }
 
 // Files returns the blob objects the image links, and the one holding sum
-// (nil if none), for the sweep, export and deduplication.
+// (nil if none), for the sweep, export and deduplication. When sum is non-nil
+// it queries only the matching digest without materializing the full table.
 func (d *DB) Files(sum *[32]byte) (linked map[string]File, same *File, err error) {
 	linked = map[string]File{}
 	var n int
 	if err := d.conn.QueryRowContext(context.Background(), "SELECT count(*) FROM sqlite_schema WHERE name = '_state_blobs'").Scan(&n); err != nil || n == 0 {
 		return linked, nil, err
+	}
+	if sum != nil {
+		var f File
+		var h []byte
+		err := d.conn.QueryRowContext(context.Background(),
+			"SELECT object, size, sha256, chunks FROM _state_blobs WHERE object IS NOT NULL AND sha256 = ? LIMIT 1",
+			sum[:]).Scan(&f.Object, &f.Size, &h, &f.Chunks)
+		if errors.Is(err, sql.ErrNoRows) {
+			return linked, nil, nil
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		if len(h) != 32 {
+			return nil, nil, fmt.Errorf("%w: invalid blob sha256", ErrCorrupt)
+		}
+		f.SHA256 = [32]byte(h)
+		return linked, &f, nil
 	}
 	rows, err := d.conn.QueryContext(context.Background(), "SELECT object, size, sha256, chunks FROM _state_blobs WHERE object IS NOT NULL")
 	if err != nil {
@@ -609,20 +651,20 @@ func (d *DB) Files(sum *[32]byte) (linked map[string]File, same *File, err error
 		if err := rows.Scan(&f.Object, &f.Size, &h, &f.Chunks); err != nil {
 			return nil, nil, err
 		}
+		if len(h) != 32 {
+			return nil, nil, fmt.Errorf("%w: invalid blob sha256", ErrCorrupt)
+		}
 		f.SHA256 = [32]byte(h)
 		linked[f.Object] = f
-		if sum != nil && same == nil && f.SHA256 == *sum {
-			same = &f
-		}
 	}
-	return linked, same, rows.Err()
+	return linked, nil, rows.Err()
 }
 
 // dropTemp drops every temp object on the connection so nothing created during
 // a mutation persists across transactions or leaks into reads.
 func (d *DB) dropTemp() error {
 	rows, err := d.conn.QueryContext(context.Background(),
-		"SELECT type, name FROM sqlite_temp_schema WHERE type IN ('trigger','view','table') AND name NOT LIKE 'sqlite_%'")
+		"SELECT type, name FROM sqlite_temp_schema WHERE type IN ('trigger','view','table') AND name NOT GLOB 'sqlite_*'")
 	if err != nil {
 		return err
 	}
@@ -675,11 +717,11 @@ func (c roConnector) Connect(context.Context) (driver.Conn, error) {
 		dc.Close()
 		return nil, errors.New("engine: driver connection lacks authorizer or hooks")
 	}
-	libMode := &atomic.Bool{}
+	st := &roConnState{}
 	readPolicy := policy(read, c.modules)
 	reg.RegisterCommitHook(func() int32 { return 1 })
 	if err := reg.RegisterAuthorizer(func(a sqlite.AuthorizerActionCode, a1, a2, db, tv string) sqlite.AuthorizerReturnCode {
-		if libMode.Load() {
+		if st.libMode.Load() {
 			return sqlite.AuthorizerOK
 		}
 		return readPolicy(a, a1, a2, db, tv)
@@ -687,7 +729,7 @@ func (c roConnector) Connect(context.Context) (driver.Conn, error) {
 		dc.Close()
 		return nil, err
 	}
-	c.modes.Store(dc, libMode)
+	c.modes.Store(dc, st)
 	return dc, nil
 }
 
@@ -737,27 +779,33 @@ func (d *DB) ReadConcurrent(ctx context.Context, fn func(*View) ([]byte, error))
 		return nil, err
 	}
 	defer conn.Close()
-	var libMode *atomic.Bool
+	var st *roConnState
 	if err := conn.Raw(func(dc any) error {
 		v, ok := d.roModes.Load(dc)
 		if !ok {
 			return errors.New("engine: read-only connection missing mode flag")
 		}
-		libMode = v.(*atomic.Bool)
+		st = v.(*roConnState)
 		return nil
 	}); err != nil {
 		return nil, err
 	}
-	libMode.Store(true)
+	if !st.limited.Load() {
+		if err := applyLimits(conn); err != nil {
+			return nil, err
+		}
+		st.limited.Store(true)
+	}
+	st.libMode.Store(true)
 	_, err = conn.ExecContext(ctx, "BEGIN")
-	libMode.Store(false)
+	st.libMode.Store(false)
 	if err != nil {
 		return nil, err
 	}
 	defer func() {
-		libMode.Store(true)
+		st.libMode.Store(true)
 		_, rerr := conn.ExecContext(context.Background(), "ROLLBACK")
-		libMode.Store(false)
+		st.libMode.Store(false)
 		err = withCleanup(err, rerr)
 	}()
 	v := &View{scope{conn: conn}}

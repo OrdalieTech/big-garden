@@ -1,6 +1,7 @@
 package garden
 
 import (
+	"bytes"
 	"fmt"
 	"strings"
 	"time"
@@ -107,6 +108,7 @@ func (c Config) validate() (Config, error) {
 	if err = head.ValidNode(c.NodeID); err != nil {
 		return c, invalid(err.Error())
 	}
+	c.Key = bytes.Clone(c.Key)
 	c.Limits, err = c.Limits.resolve()
 	return c, err
 }

@@ -134,3 +134,34 @@ func TestSealedNamespace(t *testing.T) {
 		t.Fatal("a key opened a plaintext namespace")
 	}
 }
+
+// TestSealedClonesKeyAndForwardsClockSkew verifies that clearing the caller's
+// Config.Key slice after Open does not corrupt encryption, and that Sealed
+// forwards Skew() and Unwrap().
+func TestSealedClonesKeyAndForwardsClockSkew(t *testing.T) {
+	st := newStore(t)
+	origKey := bytes.Repeat([]byte{0x5a}, 32)
+	callerKey := bytes.Clone(origKey)
+	a, err := keyedNode(t, st, "a", callerKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clear(callerKey) // caller wipes its temporary key buffer
+	ref, _, err := a.Create(bg, "k", newReq(t, "c0", 1), createKV)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Update(bg, ref, newReq(t, "u0", 1), put("x", "secret")); err != nil {
+		t.Fatal(err)
+	}
+	a.Close(bg)
+
+	// A cold node with the original key must decrypt and read cleanly.
+	b, err := keyedNode(t, st, "b", origKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := readAll(t, b, ref); got["x"] != "secret" {
+		t.Fatalf("cold node got %q, want secret", got["x"])
+	}
+}

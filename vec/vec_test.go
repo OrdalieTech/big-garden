@@ -249,3 +249,17 @@ func TestQuantizeNonMultipleOf32(t *testing.T) {
 		}
 	}
 }
+
+func TestNearestOverflowAndF32NullRejected(t *testing.T) {
+	packed := []byte{0x0f, 0xf0}
+	q := []byte{0x0f}
+	got := vec.Nearest(packed, q, math.MaxInt)
+	if len(got) != 2 || got[0] != 0 || got[1] != 1 {
+		t.Fatalf("Nearest(MaxInt) = %v, want [0 1]", got)
+	}
+	db := open(t)
+	var b []byte
+	if err := db.QueryRow("SELECT vec_f32('[1, null]')").Scan(&b); err == nil {
+		t.Fatalf("vec_f32 accepted JSON null element: %x", b)
+	}
+}

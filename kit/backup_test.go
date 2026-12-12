@@ -119,3 +119,44 @@ func TestBackupRestoreDrill(t *testing.T) {
 		}
 	}
 }
+
+// TestKitRestoreRejectsTruncatedAndEmpty verifies that Restore rejects empty
+// input and backup tar streams truncated before the two zero end-of-archive blocks.
+func TestKitRestoreRejectsTruncatedAndEmpty(t *testing.T) {
+	src, err := garden.Open(bg, garden.Config{
+		LocalDir: t.TempDir(), Prefix: "src", NodeID: "a", CacheDir: t.TempDir(),
+		Limits: garden.Limits{EntityBytes: 1 << 20, CacheBytes: 4 << 20, Recoveries: 1},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close(bg)
+	for _, k := range []string{"k1", "k2"} {
+		if _, err := src.Write(bg, k, 1, func(tx *garden.Tx) error {
+			_, err := tx.Exec(bg, "CREATE TABLE kv(k TEXT PRIMARY KEY, v TEXT); INSERT INTO kv VALUES('a', ?)", k)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var full bytes.Buffer
+	if n, err := Backup(bg, src, &full); err != nil || n != 2 {
+		t.Fatalf("Backup: n=%d err=%v", n, err)
+	}
+	dst, err := garden.Open(bg, garden.Config{
+		LocalDir: t.TempDir(), Prefix: "dst", NodeID: "b", CacheDir: t.TempDir(),
+		Limits: garden.Limits{EntityBytes: 1 << 20, CacheBytes: 4 << 20, Recoveries: 1},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dst.Close(bg)
+	if _, err := Restore(bg, dst, bytes.NewReader(nil)); err == nil {
+		t.Fatal("Restore accepted empty input")
+	}
+	// Strip the two 512-byte zero end-of-archive blocks.
+	raw := full.Bytes()
+	if _, err := Restore(bg, dst, bytes.NewReader(raw[:len(raw)-1024])); err == nil {
+		t.Fatal("Restore accepted backup missing end-of-archive blocks")
+	}
+}

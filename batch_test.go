@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -477,5 +478,63 @@ func TestBatchCanceledMemberTypedError(t *testing.T) {
 		if !errors.As(memberErr, &ge) {
 			t.Fatalf("expected typed *garden.Error, got %T: %v", memberErr, memberErr)
 		}
+	}
+}
+
+type sliceErr []string
+
+func (e sliceErr) Error() string { return strings.Join(e, ";") }
+
+// TestNonComparableCallbackErrorDoesNotPanic verifies that a callback
+// returning a non-comparable concrete error type (such as a slice error)
+// passes through cleanly in both standalone and batched Updates without
+// panicking or leaking unpublished local WAL.
+func TestNonComparableCallbackErrorDoesNotPanic(t *testing.T) {
+	st := newStore(t)
+	n := testNode(t, st, "a", func(l *Limits) { l.BatchMax = 16 })
+	ref, _, err := n.Create(bg, "k", newReq(t, "c0", 1), createKV)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := sliceErr{"bad", "input"}
+	if _, err := n.Update(bg, ref, newReq(t, "u1", 1), func(tx *Tx) ([]byte, error) {
+		return nil, want
+	}); err == nil || err.Error() != want.Error() {
+		t.Fatalf("standalone Update err = %v, want %v", err, want)
+	}
+	entered, release := make(chan struct{}), make(chan struct{})
+	var leaderErr, memberErr error
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		_, leaderErr = n.Update(bg, ref, newReq(t, "leader", 1), func(tx *Tx) ([]byte, error) {
+			close(entered)
+			<-release
+			return put("leader", "ok")(tx)
+		})
+	})
+	<-entered
+	wg.Go(func() {
+		_, memberErr = n.Update(bg, ref, newReq(t, "member", 1), func(tx *Tx) ([]byte, error) {
+			return nil, sliceErr{"member", "err"}
+		})
+	})
+	e, _ := n.entity("k")
+	defer n.drop(e)
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); {
+		e.qmu.Lock()
+		ql := len(e.queue)
+		e.qmu.Unlock()
+		if ql > 0 {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	close(release)
+	wg.Wait()
+	if leaderErr != nil {
+		t.Fatalf("leader err = %v", leaderErr)
+	}
+	if memberErr == nil || memberErr.Error() != "member;err" {
+		t.Fatalf("member err = %v, want member;err", memberErr)
 	}
 }

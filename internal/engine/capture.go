@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"bufio"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -228,6 +229,7 @@ func xorPage(sum *ltx.Checksum, f io.ReaderAt, p uint32, buf []byte) error {
 // page, and the caller XORs out pages it replaces or truncates.
 type encoder struct {
 	enc  *ltx.Encoder
+	bw   *bufio.Writer
 	out  hashWriter
 	sum  ltx.Checksum
 	obj  Object
@@ -236,7 +238,8 @@ type encoder struct {
 
 func newEncoder(w io.Writer, commit uint32, min, max uint64, pre head.Checksum) (*encoder, error) {
 	e := &encoder{out: hashWriter{w: w, h: sha256.New()}, sum: ltx.Checksum(pre)}
-	e.enc, _ = ltx.NewEncoder(&e.out) // never fails
+	e.bw = bufio.NewWriterSize(&e.out, 64<<10)
+	e.enc, _ = ltx.NewEncoder(e.bw) // never fails
 	e.obj = Object{Ref: head.Ref{MinSequence: min, MaxSequence: max, PreChecksum: pre}, PageCount: commit}
 	if min == 0 || max < min || max > head.MaxInt {
 		return nil, fmt.Errorf("engine: invalid sequence range %d..%d", min, max)
@@ -259,6 +262,9 @@ func (e *encoder) close() (Object, error) {
 	post := ltx.ChecksumFlag | e.sum
 	e.enc.SetPostApplyChecksum(post)
 	if err := e.enc.Close(); err != nil {
+		return Object{}, err
+	}
+	if err := e.bw.Flush(); err != nil {
 		return Object{}, err
 	}
 	e.obj.Ref.PostChecksum = head.Checksum(post)

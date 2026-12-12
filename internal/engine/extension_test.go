@@ -513,3 +513,53 @@ func TestActivationRunsNoModuleCode(t *testing.T) {
 		t.Fatalf("query of the module: %v", err)
 	}
 }
+
+// TestRenameToStateBlobsAndReservedTriggerAndTempGlob verifies:
+// 1. Renaming a user table to _state_blobs is rejected with ErrReserved.
+// 2. Temp table names matching LIKE 'sqlite_%' (e.g. sqliteStage) are dropped by dropTemp.
+// 3. ReadConcurrent enforces SQLITE_LIMIT_LENGTH.
+// 4. An imported trigger targeting _state_receipts is rejected at activation.
+func TestRenameToStateBlobsAndReservedTriggerAndTempGlob(t *testing.T) {
+	f := newFixture(t, 4000)
+	if _, _, err := f.d.Mutate(commit(1), func(tx *Tx) ([]byte, error) {
+		if _, err := tx.Exec(bg, "CREATE TABLE app(x INT)"); err != nil {
+			return nil, err
+		}
+		_, err := tx.Exec(bg, "ALTER TABLE app RENAME TO _state_blobs")
+		return nil, err
+	}); !errors.Is(err, ErrReserved) {
+		t.Fatalf("rename to _state_blobs: got %v, want ErrReserved", err)
+	}
+
+	// Temp table named sqliteStage must not survive dropTemp.
+	if _, _, err := f.d.Mutate(commit(2), func(tx *Tx) ([]byte, error) {
+		_, err := tx.Exec(bg, "CREATE TEMP TABLE sqliteStage(x INT); INSERT INTO sqliteStage VALUES (1)")
+		return nil, err
+	}); err != nil {
+		t.Fatalf("temp table sqliteStage: %v", err)
+	}
+	var cnt int
+	if err := f.d.conn.QueryRowContext(bg, "SELECT count(*) FROM sqlite_temp_schema WHERE name = 'sqliteStage'").Scan(&cnt); err != nil || cnt != 0 {
+		t.Fatalf("sqliteStage survived dropTemp: cnt=%d err=%v", cnt, err)
+	}
+	f.publish(t, false)
+
+	// ReadConcurrent must enforce SQLITE_LIMIT_LENGTH (1 MiB).
+	if _, err := f.d.ReadConcurrent(bg, func(v *View) ([]byte, error) {
+		return nil, v.Query(bg, "SELECT length(zeroblob(2097152))", nil, nil)
+	}); err == nil {
+		t.Fatal("ReadConcurrent allowed 2 MiB zeroblob past SQLITE_LIMIT_LENGTH")
+	}
+
+	// A trigger targeting _state_receipts in an imported image must fail Restore.
+	if err := f.d.inTx(func() error {
+		return f.d.exec(`UPDATE _state_meta SET sequence = sequence + 1;
+			CREATE TRIGGER wipe_receipt AFTER UPDATE ON _state_receipts BEGIN DELETE FROM _state_receipts WHERE sequence = NEW.sequence; END`)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	f.publish(t, false)
+	if _, _, err := Restore(bg, plain, filepath.Join(t.TempDir(), "r"), head.MaxPages, &f.head, readers(f.objs), nil); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("restore with trigger on _state_receipts: got %v, want ErrCorrupt", err)
+	}
+}

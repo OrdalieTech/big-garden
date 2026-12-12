@@ -315,26 +315,36 @@ func (s *spool) Close() {
 	}
 }
 
+// cbError wraps a callback's error in a comparable pointer so err == cb
+// never panics on non-comparable error concrete types (e.g. slice/map errors).
+type cbError struct{ err error }
+
+func (e *cbError) Error() string { return e.err.Error() }
+func (e *cbError) Unwrap() error { return e.err }
+
 // scoped wraps a callback to enforce ResultBytes and to tell its own error
 // apart from library errors.
-func scoped[T any](limit int, fn func(T) ([]byte, error), cb *error) func(T) ([]byte, error) {
+func scoped[T any](limit int, fn func(T) ([]byte, error), cb **cbError) func(T) ([]byte, error) {
 	return func(t T) ([]byte, error) {
 		r, err := fn(t)
 		if err == nil && len(r) > limit {
 			err = errResultTooLarge
 		}
-		*cb = err
-		return r, err
+		if err != nil {
+			*cb = &cbError{err}
+			return r, *cb
+		}
+		return r, nil
 	}
 }
 
 // callbackError returns the caller's error unchanged, or maps a library one.
-func callbackError(err, cb error) error {
+func callbackError(err error, cb *cbError) error {
 	switch {
-	case cb == errResultTooLarge:
-		return newError(CodeCapacity, cb.Error(), nil)
+	case cb != nil && cb.err == errResultTooLarge:
+		return newError(CodeCapacity, cb.err.Error(), nil)
 	case cb != nil && err == cb:
-		return err
+		return cb.err
 	}
 	return engineError(err)
 }
@@ -393,7 +403,7 @@ func (n *Node) Read(ctx context.Context, ref Ref, schema uint32, fn func(*View) 
 		return Result{}, &Error{Code: CodeSchemaMismatch, At: Version{e.h.Incarnation, e.h.Sequence}, Schema: e.h.Schema,
 			Message: "stored schema differs"}
 	}
-	var cb error
+	var cb *cbError
 	v, err := e.db.Read(scoped(math.MaxInt, func(v *engine.View) ([]byte, error) { return fn(&View{v}) }, &cb)) // stores nothing: unbounded (D22)
 	if err != nil {
 		return Result{}, callbackError(err, cb)
@@ -454,12 +464,8 @@ func (n *Node) ReadStale(ctx context.Context, ref Ref, schema uint32, maxAge tim
 			return Result{}, newError(CodeUnavailable, "entity activation in progress", nil)
 		}
 	}
-	valid := e.validTime()
-	age := time.Duration(0)
-	if !valid.IsZero() {
-		age = time.Since(valid)
-	}
-	if valid.IsZero() || age >= maxAge/2 {
+	age, hasValid := e.validAge()
+	if !hasValid || age >= maxAge/2 {
 		n.refreshAsync(e, ref, maxAge)
 	}
 	if e.h.Schema != schema {
@@ -475,9 +481,11 @@ func (n *Node) ReadStale(ctx context.Context, ref Ref, schema uint32, maxAge tim
 	}
 	db, ver := e.db, Version{e.h.Incarnation, e.h.Sequence}
 	e.touch()
-	var cb error
-	v, err := db.ReadConcurrent(ctx, scoped(math.MaxInt, func(v *engine.View) ([]byte, error) { return fn(&View{v}) }, &cb))
-	e.rw.RUnlock()
+	var cb *cbError
+	v, err := func() ([]byte, error) {
+		defer e.rw.RUnlock()
+		return db.ReadConcurrent(ctx, scoped(math.MaxInt, func(v *engine.View) ([]byte, error) { return fn(&View{v}) }, &cb))
+	}()
 	if err != nil {
 		return Result{}, callbackError(err, cb)
 	}
@@ -541,7 +549,7 @@ func (n *Node) attachWarm(ctx context.Context, e *entity, ref Ref) bool {
 	if e.db != nil {
 		e.db.Discard()
 	}
-	e.db, e.h, e.etag, e.pages = db, &h, w.ETag, pages
+	e.db, e.h, e.etag, e.pages = db, &h, "", pages
 	e.unverified = true
 	e.setValid(time.Time{})
 	e.behindSince.Store(0)
@@ -580,8 +588,21 @@ func (n *Node) refreshAsync(e *entity, ref Ref, maxAge time.Duration) {
 			return
 		}
 		defer n.leave(e)
-		if n.isClosed() || e.unresolved != nil {
+		if n.isClosed() {
 			return
+		}
+		if c := e.unresolved; c != nil {
+			if wait := n.cfg.Limits.StorageAttemptTimeout; time.Since(e.tried) >= wait {
+				rctx, rcancel := context.WithTimeout(ctx, wait)
+				n.resolve(rctx, e, c)
+				rcancel()
+				e.tried = time.Now()
+			}
+			if e.unresolved != nil {
+				backoff := min(max(maxAge/2, 20*time.Millisecond), time.Second)
+				e.retryAfter.Store(time.Now().Add(backoff).UnixNano())
+				return
+			}
 		}
 		err := n.syncFollower(ctx, e, ref)
 		if ge, ok := hasCode(err, CodeIncarnationMismatch); ok && ge.Route != nil {
@@ -652,16 +673,26 @@ func (n *Node) syncFollower(ctx context.Context, e *entity, ref Ref) error {
 	}
 	// Case A: data unchanged (only owner/compaction changed).
 	if oldDB != nil && oldDB.Published() == imageOf(cur) {
-		e.rw.Lock()
-		if oldH != nil && !slices.Equal(links(oldH), links(cur)) {
-			e.pages = nil
+		verified := true
+		if e.unverified {
+			if oldDB.Verify(ctx, cur) == nil {
+				e.unverified = false
+			} else {
+				verified = false
+			}
 		}
-		e.h, e.etag = cur, obj.ETag
-		e.behindSince.Store(0)
-		e.setValid(issued)
-		e.rw.Unlock()
-		n.writeSidecar(e)
-		return nil
+		if verified {
+			e.rw.Lock()
+			if oldH != nil && !slices.Equal(links(oldH), links(cur)) {
+				e.pages = nil
+			}
+			e.h, e.etag = cur, obj.ETag
+			e.behindSince.Store(0)
+			e.setValid(issued)
+			e.rw.Unlock()
+			n.writeSidecar(e)
+			return nil
+		}
 	}
 	if oldDB != nil {
 		e.behindSince.CompareAndSwap(0, time.Now().UnixNano())
@@ -843,7 +874,7 @@ func (n *Node) Create(ctx context.Context, key string, req Request, fn func(*Tx)
 		if err != nil {
 			return nil, nil, engineError(err)
 		}
-		var cb error
+		var cb *cbError
 		built := false
 		defer func() { // also on a callback panic
 			if !built {
@@ -1208,15 +1239,19 @@ func (n *Node) mutate(ctx context.Context, ref Ref, req Request, kind byte, to u
 			return Result{}, err
 		}
 		res, verdict := n.admit(e, req, bound)
-		var cb error
+		var cb *cbError
 		var seq uint64
 		var result []byte
+		speculative := false
 		if verdict == nil && res == nil {
 			e.rw.Lock()
 			e.db.CloseReaders()
 			e.mutating = true
 			e.rw.Unlock()
 			defer func() {
+				if speculative {
+					e.discard()
+				}
 				e.rw.Lock()
 				e.mutating = false
 				e.rw.Unlock()
@@ -1226,11 +1261,15 @@ func (n *Node) mutate(ctx context.Context, ref Ref, req Request, kind byte, to u
 			failpoint("sql.before")
 			result, seq, err = e.db.Mutate(engine.Commit{ID: head.OpID(req.ID), Bound: bound, Schema: to, FloorMs: uint64(floor), Fresh: n.fresh(e)},
 				scoped(n.cfg.Limits.ResultBytes, func(t *engine.Tx) ([]byte, error) { failpoint("sql.inside"); return fn(&Tx{t: t}) }, &cb))
-			if err != nil && (cb == nil || cb == errResultTooLarge) {
+			if err != nil && (cb == nil || cb.err == errResultTooLarge || err != cb) {
 				e.discard()
 				return Result{}, withOp(callbackError(err, cb), req.ID)
 			}
-			verdict = err
+			if err != nil {
+				verdict = cb.err
+			} else {
+				speculative = true
+			}
 		}
 		if verdict != nil || res != nil { // a state-dependent answer: barrier first
 			changed, err := n.barrier(ctx, e, t0)
@@ -1249,12 +1288,14 @@ func (n *Node) mutate(ctx context.Context, ref Ref, req Request, kind byte, to u
 		var batch []*waiter
 		if m != nil {
 			if batch, err = n.collect(e); err != nil {
+				speculative = false
 				e.discard()
 				err = newError(CodeUnavailable, "a batch member failed locally", err)
 				n.deliver(e, batch, nil, err)
 				return Result{}, withOp(err, req.ID)
 			}
 		}
+		speculative = false
 		return n.publishUpdate(ctx, e, req, bound, to, result, seq, batch)
 	}
 	return Result{}, &Error{Code: CodeRouteChanged, Operation: req.ID, Message: "the head changed twice during the operation"}
@@ -1456,7 +1497,7 @@ func (n *Node) collect(e *entity) (batch []*waiter, err error) {
 			continue
 		}
 		n.removeSidecar(e.db)
-		var cb error
+		var cb *cbError
 		floor := n.now().Add(-n.cfg.Limits.ReceiptRetention).UnixMilli()
 		result, seq, err := e.db.Mutate(engine.Commit{ID: head.OpID(m.req.ID), Bound: m.bound, Schema: m.req.Schema, FloorMs: uint64(floor), Fresh: n.fresh(e)},
 			scoped(n.cfg.Limits.ResultBytes, func(t *engine.Tx) (r []byte, err error) {

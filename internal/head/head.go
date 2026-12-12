@@ -431,6 +431,13 @@ func Successor(prev, next *Head) error {
 		(prev.Owner != nil && next.Owner != nil && *prev.Owner == *next.Owner)
 	sameTail := (prev.Tail == nil && next.Tail == nil) || (prev.Tail != nil && next.Tail != nil &&
 		prev.Tail.Ref() == next.Tail.Ref() && bytes.Equal(prev.Tail.Data, next.Tail.Data))
+	// D35: announcing a pending off-mutex snapshot may externalize prev.Tail into
+	// an identical delta ref appended to prev.Deltas at the unchanged sequence.
+	tailExternalized := sameOwner && next.Owner != nil &&
+		prev.Pending == nil && next.Pending != nil && next.Pending.Revision == next.Revision &&
+		prev.Tail != nil && next.Tail == nil && next.Snapshot == prev.Snapshot &&
+		len(next.Deltas) == len(prev.Deltas)+1 && slices.Equal(next.Deltas[:len(prev.Deltas)], prev.Deltas) &&
+		sameTailRef(next.Deltas[len(prev.Deltas)], prev.Tail.Ref(), prev.Revision)
 	switch {
 	case next.Namespace != prev.Namespace || next.Key != prev.Key || next.Incarnation != prev.Incarnation:
 		return errors.New("identity changed")
@@ -443,7 +450,7 @@ func Successor(prev, next *Head) error {
 	case next.Sequence == prev.Sequence && (next.Schema != prev.Schema ||
 		next.DatabaseChecksum != prev.DatabaseChecksum || next.PageCount != prev.PageCount):
 		return errors.New("data changed without a new sequence")
-	case next.Sequence == prev.Sequence && !sameTail && !(next.Tail == nil && (len(next.Deltas) == 0 || next.Deleted)):
+	case next.Sequence == prev.Sequence && !sameTail && !tailExternalized && !(next.Tail == nil && (len(next.Deltas) == 0 || next.Deleted)):
 		return errors.New("tail changed without a new sequence or a snapshot")
 	case next.Sequence > prev.Sequence && (!sameOwner || next.Owner == nil):
 		return errors.New("data changed by a non-owner")
@@ -477,6 +484,12 @@ func (h *Head) PendingObject(r Ref) bool {
 	}
 	base, attempt, _, err := ParseObjectKey(ObjectPrefix(h.Key, h.Incarnation), r.Key)
 	return err == nil && attempt == h.Pending.Attempt && base == h.Pending.Revision
+}
+
+func sameTailRef(d, t Ref, base uint64) bool {
+	return d.BaseRevision == base && d.SHA256 == t.SHA256 && d.Bytes == t.Bytes &&
+		d.MinSequence == t.MinSequence && d.MaxSequence == t.MaxSequence &&
+		d.PreChecksum == t.PreChecksum && d.PostChecksum == t.PostChecksum
 }
 
 // Object keys, relative to the namespace prefix.

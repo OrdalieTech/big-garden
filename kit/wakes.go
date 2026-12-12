@@ -222,10 +222,12 @@ func (w *Wakes) fire(ctx context.Context, shard string) {
 			next = now + backoff.Milliseconds()
 		}
 		in := append(stamp(next, now), d.key...)
+		recorded := false
 		if req, rerr := request([]byte(doneOp), in); rerr == nil {
-			w.r.Mutate(ctx, Call{Op: doneOp, Key: shard, Req: req, Input: in})
+			_, _, derr := w.r.Mutate(ctx, Call{Op: doneOp, Key: shard, Req: req, Input: in})
+			recorded = derr == nil
 		}
-		if err == nil && w.done != nil && len(res.Value) > 8 {
+		if recorded && err == nil && w.done != nil && len(res.Value) > 8 {
 			w.done(d.key, res.Value[8:])
 		}
 	}

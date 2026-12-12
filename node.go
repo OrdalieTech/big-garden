@@ -134,7 +134,18 @@ func (n *Node) sweeper() {
 			n.mu.Lock()
 			n.scan(now.Add(-n.cfg.Limits.IdleTimeout), nil)
 			n.pruneUnborn(now)
+			n.pruneUploads(now)
 			n.mu.Unlock()
+		}
+	}
+}
+
+// pruneUploads drops expired completed blob upload entries so abandoned
+// uploads do not accumulate in memory; under n.mu.
+func (n *Node) pruneUploads(now time.Time) {
+	for k, u := range n.uploads {
+		if !u.until.IsZero() && !now.Before(u.until) {
+			delete(n.uploads, k)
 		}
 	}
 }
@@ -196,8 +207,11 @@ func pause(ctx context.Context, d time.Duration) error {
 func (n *Node) scan(cutoff time.Time, self *entity) (resident int, used int64, lru *entity) {
 	var at time.Time
 	for _, e := range n.entities {
-		if e == self || !e.mu.TryLock() {
-			if b := e.bytes.Load(); b > 0 || e.building && e != self {
+		if e == self {
+			continue
+		}
+		if !e.mu.TryLock() {
+			if b := e.bytes.Load(); b > 0 || e.building {
 				resident, used = resident+1, used+b
 			}
 			continue

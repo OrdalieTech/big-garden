@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"math/bits"
 	"os"
 
 	"github.com/OrdalieTech/big-garden/internal/head"
@@ -425,7 +426,10 @@ func applyStream(ctx context.Context, f *os.File, img Image, ref head.Ref, r io.
 	}
 	next, carried, err := applyDecoder(ctx, f, img, ref, dec, false)
 	if err != nil {
-		return img, 0, sg.classify(err)
+		if sg.srcErr != nil {
+			return img, 0, sg.srcErr
+		}
+		return img, 0, err
 	}
 	if err := sg.verify(ref); err != nil {
 		return img, 0, err
@@ -781,12 +785,16 @@ func Compact(ctx context.Context, w io.Writer, refs []head.Ref, objs []io.Reader
 		inputs[i] = ctxReader{ctx, io.NewSectionReader(objs[i], 0, int64(ref.Bytes))}
 	}
 	out := hashWriter{w: w, h: sha256.New()}
-	c, err := ltx.NewCompactor(&out, inputs)
+	bw := bufio.NewWriterSize(&out, 64<<10)
+	c, err := ltx.NewCompactor(bw, inputs)
 	if err != nil {
 		return Object{}, err
 	}
 	c.AllowNonContiguousTXIDs = false
 	if err := c.Compact(ctx); err != nil {
+		return Object{}, err
+	}
+	if err := bw.Flush(); err != nil {
 		return Object{}, err
 	}
 	first, last := refs[0], refs[len(refs)-1]
@@ -798,10 +806,19 @@ func Compact(ctx context.Context, w io.Writer, refs []head.Ref, objs []io.Reader
 	o := Object{Ref: head.Ref{MinSequence: first.MinSequence, MaxSequence: last.MaxSequence, PreChecksum: first.PreChecksum,
 		PostChecksum: last.PostChecksum, Bytes: uint64(out.n)}, PageCount: commit}
 	copy(o.Ref.SHA256[:], out.h.Sum(nil))
-	for p := uint32(1); p <= commit; p++ {
-		if int(p/64) < len(used) && used[p/64]&(1<<(p%64)) != 0 {
-			o.Pages++
+	lastWord := int(commit / 64)
+	for i := 0; i <= lastWord && i < len(used); i++ {
+		w := used[i]
+		if i == 0 {
+			w &^= 1 // page numbers start at 1
 		}
+		if i == lastWord {
+			rem := commit%64 + 1
+			if rem < 64 {
+				w &= (uint64(1) << rem) - 1
+			}
+		}
+		o.Pages += uint32(bits.OnesCount64(w))
 	}
 	return o, nil
 }
