@@ -1408,3 +1408,63 @@ func TestReadStaleIncarnationMismatchAndNilCallbacks(t *testing.T) {
 	_, err = owner.Migrate(bg, ref1, newReq(t, "nil-mig", 1), 2, nil)
 	wantCode(t, err, CodeInvalidArgument)
 }
+
+// TestReadStalePanicDoesNotDeadlockNode verifies that a panicking ReadStale
+// callback releases e.rw.RUnlock so subsequent mutations and Close do not deadlock.
+func TestReadStalePanicDoesNotDeadlockNode(t *testing.T) {
+	st := newStore(t)
+	n := testNode(t, st, "a", nil)
+	r, err := n.Write(bg, "k", 1, func(tx *Tx) error {
+		_, err := tx.Exec(bg, "CREATE TABLE kv(k TEXT PRIMARY KEY, v TEXT); INSERT INTO kv VALUES('a','1')")
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref := Ref{Key: "k", Incarnation: r.Version.Incarnation}
+	func() {
+		defer func() { _ = recover() }()
+		_, _ = n.ReadStale(bg, ref, 1, time.Hour, func(v *View) ([]byte, error) {
+			panic("boom")
+		})
+	}()
+	// Must acquire write lock without deadlocking.
+	ctx, cancel := context.WithTimeout(bg, 3*time.Second)
+	defer cancel()
+	if _, err := n.Write(ctx, "k", 1, func(tx *Tx) error {
+		_, err := tx.Exec(ctx, "UPDATE kv SET v='2'")
+		return err
+	}); err != nil {
+		t.Fatalf("Write after ReadStale panic failed: %v", err)
+	}
+}
+
+// TestWriteFastPathSkipsResolveOnCachedOwner verifies that repeated Write
+// calls on a hot owner with a cached Ref do not perform extra Resolve GETs.
+func TestWriteFastPathSkipsResolveOnCachedOwner(t *testing.T) {
+	mem := storetest.NewMem()
+	n := testNode(t, mem, "a", nil)
+	if _, err := n.Write(bg, "k", 1, func(tx *Tx) error {
+		_, err := tx.Exec(bg, "CREATE TABLE kv(k TEXT PRIMARY KEY, v TEXT)")
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	n.wg.Wait()
+	before := len(mem.Journal())
+	if _, err := n.Write(bg, "k", 1, func(tx *Tx) error {
+		_, err := tx.Exec(bg, "INSERT OR REPLACE INTO kv VALUES('a','2')")
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	headGets := 0
+	for _, a := range mem.Journal()[before:] {
+		if a.Op == "get" && strings.HasSuffix(a.Key, "/head.json") {
+			headGets++
+		}
+	}
+	if headGets != 0 {
+		t.Fatalf("hot Write made %d head GETs, want 0", headGets)
+	}
+}

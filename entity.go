@@ -45,7 +45,7 @@ type entity struct {
 	retryAfter  atomic.Int64 // unix nanos before next background refresh after an error
 	building    bool         // under Node.mu: between room and unreserve, counted as resident
 	tried       time.Time    // end of the last settle attempt of unresolved by enter (D22 fail fast)
-	validUnix   atomic.Int64 // unix nanos of issue time that last proved h current: a GET, 304 or CAS (D23)
+	validMono   atomic.Int64 // monotonic nanos from monoBase that last proved h current: a GET, 304 or CAS (D23)
 	refs        int          // operations holding e, under Node.mu: e leaves Node.entities at 0
 	waiting     atomic.Int64 // callers queued on mu (PendingPerEntity)
 	readers     atomic.Int64 // the Reads among them: they do not stop a batch (D23)
@@ -204,27 +204,30 @@ func (e *entity) clear() {
 	e.clearLocked()
 }
 
+var monoBase = time.Now().Add(-time.Second)
+
 func (e *entity) clearLocked() {
 	e.db, e.h, e.etag, e.pages = nil, nil, "", nil
 	e.unverified = false
-	e.validUnix.Store(0)
+	e.validMono.Store(0)
 	e.behindSince.Store(0)
 	e.bytes.Store(0)
 }
 
 func (e *entity) setValid(t time.Time) {
 	if t.IsZero() {
-		e.validUnix.Store(0)
+		e.validMono.Store(0)
 	} else {
-		e.validUnix.Store(t.UnixNano())
+		e.validMono.Store(max(int64(1), int64(t.Sub(monoBase))))
 	}
 }
 
-func (e *entity) validTime() time.Time {
-	if u := e.validUnix.Load(); u != 0 {
-		return time.Unix(0, u)
+func (e *entity) validAge() (time.Duration, bool) {
+	v := e.validMono.Load()
+	if v == 0 {
+		return 0, false
 	}
-	return time.Time{}
+	return max(time.Since(monoBase)-time.Duration(v), 0), true
 }
 
 func (e *entity) touch() { e.usedUnix.Store(time.Now().UnixNano()) }
@@ -249,7 +252,8 @@ func (e *entity) roReady(ref Ref) bool {
 // the local image is exactly e.h (D23): a strong read or a barrier invoked
 // at t0 then needs no GET of its own.
 func (e *entity) current(t0 time.Time) bool {
-	return e.validTime().After(t0) && e.db != nil && e.db.Published() == imageOf(e.h)
+	v := e.validMono.Load()
+	return v > 0 && v > int64(t0.Sub(monoBase)) && e.db != nil && e.db.Published() == imageOf(e.h)
 }
 
 // links are h's snapshot, deltas and tail, in order.

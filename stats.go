@@ -155,7 +155,11 @@ func (n *Node) Stats() Stats {
 	for i := range s.Storage {
 		s.Storage[i].Time = time.Duration(n.st.(limited).busy[i].Load())
 	}
-	if s3, ok := n.st.(limited).Store.(*store.S3); ok {
+	raw := n.st.(limited).Store
+	if u, ok := raw.(interface{ Unwrap() store.Store }); ok {
+		raw = u.Unwrap()
+	}
+	if s3, ok := raw.(*store.S3); ok {
 		k := s3.Counts()
 		s.CASAttempts, s.CASConflicts, s.AmbiguousPuts = k.CASAttempts, k.CASConflicts, k.AmbiguousPuts
 		for i := range s.Storage {

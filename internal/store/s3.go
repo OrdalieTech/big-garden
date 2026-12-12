@@ -362,21 +362,37 @@ func (s *S3) PutFile(ctx context.Context, key string, body io.ReaderAt, size int
 	complete := false
 	defer func() {
 		if !complete { // parts are billed until aborted
-			s.client.AbortMultipartUpload(context.WithoutCancel(ctx), &s3.AbortMultipartUploadInput{Bucket: &s.bucket, Key: k, UploadId: up.UploadId})
+			actx, acancel := context.WithTimeout(context.WithoutCancel(ctx), s.attempt)
+			defer acancel()
+			s.client.AbortMultipartUpload(actx, &s3.AbortMultipartUploadInput{Bucket: &s.bucket, Key: k, UploadId: up.UploadId}, s.once)
 		}
 	}()
 	partSize := partSizeFor(size)
 	parts := make([]types.CompletedPart, (size+partSize-1)/partSize)
 	errs := make([]error, len(parts))
+	var failed atomic.Bool
 	sem, wg := make(chan struct{}, 4), sync.WaitGroup{}
 	for i := range parts {
-		sem <- struct{}{}
+		if ctx.Err() != nil || failed.Load() {
+			break
+		}
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			errs[i] = &Error{Outcome: Unknown, Op: "put", Key: key, Err: ctx.Err()}
+			break
+		}
+		if ctx.Err() != nil || failed.Load() {
+			<-sem
+			break
+		}
 		wg.Go(func() {
 			defer func() { <-sem }()
 			off := int64(i) * partSize
 			part := io.NewSectionReader(body, off, min(partSize, size-off))
 			h := sha256.New()
 			if _, errs[i] = io.Copy(h, part); errs[i] != nil {
+				failed.Store(true)
 				return
 			}
 			errs[i] = retry(ctx, func() error {
@@ -390,11 +406,17 @@ func (s *S3) PutFile(ctx context.Context, key string, body io.ReaderAt, size int
 				}
 				return s.done(opPut, part.Size(), 0, classify("put", key, err))
 			})
+			if errs[i] != nil {
+				failed.Store(true)
+			}
 		})
 	}
 	wg.Wait()
 	if err := errors.Join(errs...); err != nil {
 		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return &Error{Outcome: Unknown, Op: "put", Key: key, Err: err}
 	}
 	cctx, ccancel := context.WithTimeout(ctx, s.attempt)
 	defer ccancel()

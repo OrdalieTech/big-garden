@@ -68,6 +68,7 @@ func (n *Node) Export(ctx context.Context, ref Ref, w io.Writer) (Version, error
 	if err := entry("snapshot.ltx", snap.n, io.NewSectionReader(snap.ReaderAt(), 0, snap.n)); err != nil {
 		return Version{}, err
 	}
+	snap.Close() // release snapshot spool before streaming blobs
 	for _, f := range blobs {
 		r, err := n.OpenBlob(ctx, ref, blobOf(f))
 		if err == nil {
@@ -146,8 +147,7 @@ func (n *Node) Import(ctx context.Context, key string, req Request, r io.Reader)
 	defer snap.Close()
 	defer func() {
 		for _, sp := range spools {
-			sp.file.Close()
-			os.Remove(sp.file.Name())
+			os.Remove(sp.path)
 		}
 	}()
 	if err != nil {
@@ -185,7 +185,7 @@ func (n *Node) Import(ctx context.Context, key string, req Request, r io.Reader)
 		return db, nil, nil
 	}, func(ctx context.Context, inc head.ID) error { // the blobs, renamed to epoch 0 by Rebase
 		for object, sp := range spools {
-			if err := n.putSpooled(ctx, head.BlobPrefix(key, inc)+"0000000000000000"+object[16:], sp.file.Name(), sp.f); err != nil {
+			if err := n.putSpooled(ctx, head.BlobPrefix(key, inc)+"0000000000000000"+object[16:], sp.path, sp.f); err != nil {
 				return err
 			}
 		}
@@ -193,14 +193,16 @@ func (n *Node) Import(ctx context.Context, key string, req Request, r io.Reader)
 	})
 }
 
-// spooled is a blob of an archive being imported.
+// spooled is a blob of an archive being imported (file closed after staging
+// so archives with thousands of blobs do not exhaust file descriptors).
 type spooled struct {
-	file *os.File
+	path string
 	f    engine.File
 }
 
 // putSpooled uploads the blob f from the file at path to key before a
-// genesis; a resumed create that finds the key keeps it only if it verifies.
+// genesis; a resumed create that finds the key keeps it only if the stored
+// object itself verifies directly from storage (never via local chunk cache).
 func (n *Node) putSpooled(ctx context.Context, key, path string, f engine.File) error {
 	file, err := os.Open(path)
 	if err != nil {
@@ -209,9 +211,15 @@ func (n *Node) putSpooled(ctx context.Context, key, path string, f engine.File) 
 	defer file.Close()
 	err = n.st.PutFile(ctx, key, file, f.Size, f.SHA256)
 	if store.OutcomeOf(err) == store.PreconditionFailed {
-		r := &blobReader{n: n, ctx: ctx, key: key, f: f, last: -2}
-		_, err = io.Copy(io.Discard, r)
-		r.Close()
+		r, gerr := n.st.Open(ctx, key, 0, f.Size+1)
+		if err = gerr; err == nil {
+			h := sha256.New()
+			k, cerr := io.Copy(h, r)
+			r.Close()
+			if err = cerr; errors.Is(err, store.ErrSealBroken) || err == nil && (k != f.Size || [32]byte(h.Sum(nil)) != f.SHA256) {
+				return newError(CodeCorrupt, "an existing blob key holds other bytes", nil)
+			}
+		}
 	}
 	if err != nil {
 		return storeError(err)
@@ -232,6 +240,7 @@ func (n *Node) readArchive(r io.Reader) (manifest, *spool, map[string]spooled, e
 	tr := tar.NewReader(cr)
 	var mj []byte
 	sum := sha256.New()
+	var afterLast int64
 	for i, name := range []string{"manifest.json", "snapshot.ltx"} {
 		limit := int64(head.MaxHeadBytes)
 		if i == 1 {
@@ -251,37 +260,38 @@ func (n *Node) readArchive(r io.Reader) (manifest, *spool, map[string]spooled, e
 		if err != nil || k != hdr.Size {
 			return bad("truncated " + name)
 		}
+		afterLast = (cr.n + 511) &^ 511
 	}
 	// archive/tar also ends at a bare EOF or one zero block: require both end blocks
-	blocks := func(size int64) int64 { return 512 + (size+511)/512*512 }
-	want, last := blocks(int64(len(mj)))+blocks(snap.n)+1024, ""
+	last := ""
 	for {
 		hdr, err := tr.Next()
 		if err == io.EOF {
 			break
 		}
-		object, ok := strings.CutPrefix(hdr.Name, "blobs/")
-		if _, valid := head.BlobEpoch(object); err != nil || !ok || !valid || object <= last || hdr.Typeflag != tar.TypeReg || hdr.Size <= inlineFile {
-			return bad("expected blobs/<object> in increasing order")
+		if err != nil {
+			return bad("corrupt tar header")
 		}
-		if hdr.Format == tar.FormatPAX {
-			want += 1024 // its extended header block and record
+		object, ok := strings.CutPrefix(hdr.Name, "blobs/")
+		if _, valid := head.BlobEpoch(object); !ok || !valid || object <= last || hdr.Typeflag != tar.TypeReg || hdr.Size <= inlineFile {
+			return bad("expected blobs/<object> in increasing order")
 		}
 		f, err := os.CreateTemp(n.dir, "import-*")
 		if err != nil {
 			return m, snap, spools, newError(CodeUnavailable, "import spool", err)
 		}
-		sp := spooled{file: f}
+		sp := spooled{path: f.Name()}
 		c := &chunker{whole: sha256.New(), part: sha256.New(), f: &sp.f}
 		spools[object], last = sp, object
-		if k, err := io.Copy(io.MultiWriter(f, c), io.LimitReader(tr, hdr.Size)); err != nil || k != hdr.Size {
+		k, cerr := io.Copy(io.MultiWriter(f, c), io.LimitReader(tr, hdr.Size))
+		if err := errors.Join(cerr, f.Close()); err != nil || k != hdr.Size {
 			return bad("truncated blobs/" + object)
 		}
 		c.close()
 		sp.f.Object, spools[object] = object, sp
-		want += blocks(hdr.Size)
+		afterLast = (cr.n + 511) &^ 511
 	}
-	if cr.n != want {
+	if cr.n != afterLast+1024 {
 		return bad("no end-of-archive blocks")
 	}
 	rest, err := io.ReadAll(io.LimitReader(r, 1<<20+1))

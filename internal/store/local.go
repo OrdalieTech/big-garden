@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -86,14 +87,14 @@ func (l *Local) pathOf(key string) (string, error) {
 }
 
 func (l *Local) readETag(p string) (string, bool, error) {
+	if _, serr := os.Stat(p); serr != nil {
+		if errors.Is(serr, os.ErrNotExist) {
+			return "", false, nil
+		}
+		return "", false, serr
+	}
 	b, err := os.ReadFile(p + ".etag")
 	if errors.Is(err, os.ErrNotExist) {
-		if _, serr := os.Stat(p); serr != nil {
-			if errors.Is(serr, os.ErrNotExist) {
-				return "", false, nil
-			}
-			return "", false, serr
-		}
 		return "\"0\"", true, nil
 	}
 	if err != nil {
@@ -189,12 +190,23 @@ func (l *Local) put(ctx context.Context, op, key string, body []byte, ifMatch st
 		if (ifMatch == "" && ok) || (ifMatch != "" && (!ok || cur != ifMatch)) {
 			return failed(op, key, PreconditionFailed, "precondition failed")
 		}
-		if _, err := writeAtomic(p, strings.NewReader(string(body))); err != nil {
-			return &Error{Outcome: Unknown, Op: op, Key: key, Err: err}
-		}
 		etag = freshETag()
-		if _, err := writeAtomic(p+".etag", strings.NewReader(etag)); err != nil {
-			return &Error{Outcome: Unknown, Op: op, Key: key, Err: err}
+		if ifMatch != "" {
+			// Replace the ETag before the body so a failed body write invalidates
+			// the previous token instead of leaving a stale ETag beside a new body.
+			if _, err := writeAtomic(p+".etag", strings.NewReader(etag)); err != nil {
+				return &Error{Outcome: Unknown, Op: op, Key: key, Err: err}
+			}
+			if _, err := writeAtomic(p, bytes.NewReader(body)); err != nil {
+				return &Error{Outcome: Unknown, Op: op, Key: key, Err: err}
+			}
+		} else {
+			if _, err := writeAtomic(p, bytes.NewReader(body)); err != nil {
+				return &Error{Outcome: Unknown, Op: op, Key: key, Err: err}
+			}
+			if _, err := writeAtomic(p+".etag", strings.NewReader(etag)); err != nil {
+				return &Error{Outcome: Unknown, Op: op, Key: key, Err: err}
+			}
 		}
 		return nil
 	})
@@ -366,9 +378,16 @@ func (l *Local) List(ctx context.Context, prefix, after string, limit int) ([]En
 	if limit < 1 || limit > maxListKeys {
 		return nil, false, l.done(opList, 0, 0, failed("list", prefix, Failed, "limit outside 1..1000"))
 	}
+	walkRoot := l.root
+	if i := strings.LastIndexByte(prefix, '/'); i >= 0 {
+		dirPrefix := prefix[:i]
+		if dirPrefix != "" && !strings.HasPrefix(dirPrefix, "/") && !strings.Contains(dirPrefix, "..") {
+			walkRoot = filepath.Join(l.root, filepath.FromSlash(dirPrefix))
+		}
+	}
 	var entries []Entry
 	err := l.withLock(func() error {
-		return filepath.WalkDir(l.root, func(p string, d fs.DirEntry, err error) error {
+		return filepath.WalkDir(walkRoot, func(p string, d fs.DirEntry, err error) error {
 			if err != nil {
 				if errors.Is(err, os.ErrNotExist) {
 					return nil

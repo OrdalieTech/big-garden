@@ -78,27 +78,37 @@ func (n *Node) ReadKey(ctx context.Context, key string, schema uint32, maxAge ti
 
 func (n *Node) mutateKey(ctx context.Context, key string, onMissing func() (Ref, Result, error), op func(Ref) (Result, error)) (Result, error) {
 	for attempt := range 4 {
-		route, err := n.Resolve(ctx, key)
-		if _, ok := hasCode(err, CodeNotFound); ok {
-			if onMissing == nil {
-				n.forgetRef(key)
-				return Result{}, nil
-			}
-			ref, res, cerr := onMissing()
-			if cerr == nil {
-				n.setRef(key, ref)
-				return res, nil
-			}
-			if _, ok := hasCode(cerr, CodeExists); ok {
-				continue
-			}
-			return Result{}, cerr
+		var ref Ref
+		usedCache := false
+		if attempt == 0 && onMissing != nil {
+			n.refMu.RLock()
+			ref, usedCache = n.refs[key]
+			n.refMu.RUnlock()
 		}
-		if err != nil {
-			return Result{}, err
+		if !usedCache {
+			route, err := n.Resolve(ctx, key)
+			if _, ok := hasCode(err, CodeNotFound); ok {
+				if onMissing == nil {
+					n.forgetRef(key)
+					return Result{}, nil
+				}
+				cref, res, cerr := onMissing()
+				if cerr == nil {
+					n.setRef(key, cref)
+					return res, nil
+				}
+				if _, ok := hasCode(cerr, CodeExists); ok {
+					continue
+				}
+				return Result{}, cerr
+			}
+			if err != nil {
+				return Result{}, err
+			}
+			ref = route.Ref
+			n.setRef(key, ref)
 		}
-		n.setRef(key, route.Ref)
-		res, err := op(route.Ref)
+		res, err := op(ref)
 		if err == nil {
 			return res, nil
 		}

@@ -14,6 +14,7 @@ import (
 	"math"
 	"strings"
 	"sync"
+	"time"
 )
 
 // Sealed encrypts the bodies of entity objects and blobs (keys holding
@@ -31,7 +32,7 @@ func Sealed(st Store, key []byte) (Store, error) {
 	if len(key) != 32 {
 		return nil, errors.New("store: a sealing key has 32 bytes")
 	}
-	return &sealed{Store: st, key: key, heads: map[string][]byte{}}, nil
+	return &sealed{Store: st, key: bytes.Clone(key), heads: map[string][]byte{}}, nil
 }
 
 // ErrSealBroken reports sealed bytes that fail authentication: corruption
@@ -48,6 +49,17 @@ type sealed struct {
 	key   []byte
 	mu    sync.Mutex
 	heads map[string][]byte // headers of objects read, for ranges (bounded)
+}
+
+// Unwrap returns the underlying Store (e.g. for S3 physical Stats).
+func (s *sealed) Unwrap() Store { return s.Store }
+
+// Skew forwards storage clock-skew sampling from the underlying Store (D22).
+func (s *sealed) Skew() time.Duration {
+	if sk, ok := s.Store.(interface{ Skew() time.Duration }); ok {
+		return sk.Skew()
+	}
+	return 0
 }
 
 func sealable(key string) bool {
@@ -100,10 +112,11 @@ func (s *sealed) seal(body io.ReaderAt, n int64) (*sealer, error) {
 
 func (z *sealer) segment(i int64) ([]byte, error) {
 	z.mu.Lock()
-	defer z.mu.Unlock()
 	if seg, ok := z.segs[i]; ok {
+		z.mu.Unlock()
 		return seg, nil
 	}
+	z.mu.Unlock()
 	plain := make([]byte, min(Segment, z.n-i*Segment))
 	if len(plain) > 0 {
 		if k, err := z.body.ReadAt(plain, i*Segment); k != len(plain) || (err != nil && err != io.EOF) {
@@ -113,11 +126,18 @@ func (z *sealer) segment(i int64) ([]byte, error) {
 			return nil, err
 		}
 	}
+	seg := z.gcm.Seal(nil, nonce(i), plain, z.hdr)
+	z.mu.Lock()
+	if prev, ok := z.segs[i]; ok {
+		z.mu.Unlock()
+		return prev, nil
+	}
 	if len(z.segs) >= 8 {
 		clear(z.segs)
 	}
-	z.segs[i] = z.gcm.Seal(nil, nonce(i), plain, z.hdr)
-	return z.segs[i], nil
+	z.segs[i] = seg
+	z.mu.Unlock()
+	return seg, nil
 }
 
 func nonce(i int64) []byte {
@@ -172,11 +192,17 @@ func (s *sealed) PutFile(ctx context.Context, key string, body io.ReaderAt, size
 		return err
 	}
 	n := SealedSize(size)
-	h := sha256.New() // the stored bytes' SHA-256, which the store may check
-	if _, err := io.Copy(h, io.NewSectionReader(z, 0, n)); err != nil {
-		return &Error{Outcome: Failed, Op: "put", Key: key, Err: err}
+	var outSum [32]byte
+	// S3 multipart (> PartBytes) hashes each part individually and ignores the
+	// whole-object digest, so skip a redundant full encryption pass there.
+	if _, isS3 := s.Store.(*S3); !isS3 || n <= PartBytes {
+		h := sha256.New() // the stored bytes' SHA-256, which the store may check
+		if _, err := io.Copy(h, io.NewSectionReader(z, 0, n)); err != nil {
+			return &Error{Outcome: Failed, Op: "put", Key: key, Err: err}
+		}
+		outSum = [32]byte(h.Sum(nil))
 	}
-	return s.Store.PutFile(ctx, key, z, n, [32]byte(h.Sum(nil)))
+	return s.Store.PutFile(ctx, key, z, n, outSum)
 }
 
 func (s *sealed) Get(ctx context.Context, key, ifNoneMatch string, max int64) (Object, error) {
@@ -191,9 +217,11 @@ func (s *sealed) Get(ctx context.Context, key, ifNoneMatch string, max int64) (O
 	if herr != nil || size > max || int64(len(o.Body)) != SealedSize(size) {
 		return Object{}, &Error{Outcome: Failed, Op: "get", Key: key, Err: ErrSealBroken}
 	}
-	r, err := s.open(o.Body, 0, size, bytes.NewReader(o.Body[sealHeader:]), true)
+	r, done, err := s.open(o.Body, 0, size, bytes.NewReader(o.Body[sealHeader:]), nil, true)
 	if err == nil {
 		o.Body, err = io.ReadAll(r)
+		r.Close()
+		<-done
 	}
 	if err != nil {
 		return Object{}, &Error{Outcome: Failed, Op: "get", Key: key, Err: err}
@@ -238,16 +266,19 @@ func (s *sealed) Open(ctx context.Context, key string, off, n int64) (io.ReadClo
 	}
 	if size == 0 {
 		// Authenticate the empty segment's 16-byte GCM tag even for 0-byte objects.
-		body, err := s.Store.Open(ctx, key, sealHeader, 17)
+		actx, cancel := context.WithCancel(ctx)
+		body, err := s.Store.Open(actx, key, sealHeader, 17)
 		if err != nil {
+			cancel()
 			return nil, err
 		}
-		r, err := s.open(hdr, 0, 0, body, true)
+		r, done, err := s.open(hdr, 0, 0, body, body, true)
 		if err != nil {
+			cancel()
 			body.Close()
 			return nil, &Error{Outcome: Failed, Op: "get", Key: key, Err: err}
 		}
-		return opened{r, body}, nil
+		return &opened{PipeReader: r, cancel: cancel, done: done}, nil
 	}
 	if off >= size || n <= 0 {
 		return io.NopCloser(bytes.NewReader(nil)), nil
@@ -260,46 +291,62 @@ func (s *sealed) Open(ctx context.Context, key string, off, n int64) (io.ReadClo
 	if atEnd {
 		want++ // detect trailing bytes past SealedSize(size)
 	}
-	body, err := s.Store.Open(ctx, key, from, want)
+	actx, cancel := context.WithCancel(ctx)
+	body, err := s.Store.Open(actx, key, from, want)
 	if err != nil {
+		cancel()
 		return nil, err
 	}
-	r, err := s.open(hdr, off, n, body, atEnd)
+	r, done, err := s.open(hdr, off, n, body, body, atEnd)
 	if err != nil {
+		cancel()
 		body.Close()
 		return nil, &Error{Outcome: Failed, Op: "get", Key: key, Err: err}
 	}
-	return opened{r, body}, nil
+	return &opened{PipeReader: r, cancel: cancel, done: done}, nil
 }
 
 type opened struct {
 	*io.PipeReader
-	body io.Closer
+	cancel context.CancelFunc
+	done   chan struct{}
+	once   sync.Once
 }
 
-func (o opened) Close() error {
-	o.PipeReader.Close() // ends the decrypting goroutine
-	return o.body.Close()
+func (o *opened) Close() error {
+	var err error
+	o.once.Do(func() {
+		o.cancel()
+		err = o.PipeReader.Close() // unblocks the decrypting goroutine
+		<-o.done                   // sole owner closes body before closing done
+	})
+	return err
 }
 
 // open returns a reader of at most n plaintext bytes from off, decrypting
-// the segments body yields from the one holding off.
-func (s *sealed) open(hdr []byte, off, n int64, body io.Reader, checkEOF bool) (*io.PipeReader, error) {
+// the segments body yields from the one holding off. If closer is non-nil,
+// the decrypting goroutine owns closing it before closing done.
+func (s *sealed) open(hdr []byte, off, n int64, body io.Reader, closer io.Closer, checkEOF bool) (*io.PipeReader, chan struct{}, error) {
 	size, err := parseHeader(hdr)
 	if err != nil {
-		return nil, ErrSealBroken
+		return nil, nil, ErrSealBroken
 	}
 	hdr = hdr[:sealHeader]
 	gcm, err := s.aead(hdr)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if off < 0 || off > size {
-		return nil, errors.New("store: a sealed object shorter than the range")
+		return nil, nil, errors.New("store: a sealed object shorter than the range")
 	}
 	seg, src := off/Segment, body
 	pr, pw := io.Pipe()
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
+		if closer != nil {
+			defer closer.Close()
+		}
 		if size == 0 {
 			var tag [16]byte
 			if _, err := io.ReadFull(src, tag[:]); err != nil {
@@ -334,19 +381,20 @@ func (s *sealed) open(hdr []byte, off, n int64, body io.Reader, checkEOF bool) (
 				return
 			}
 			plain = plain[skip:min(int64(len(plain)), skip+left)]
+			nextLeft := left - int64(len(plain))
+			if checkEOF && nextLeft == 0 {
+				var extra [1]byte
+				if k, _ := src.Read(extra[:]); k > 0 {
+					pw.CloseWithError(ErrSealBroken)
+					return
+				}
+			}
 			if _, err := pw.Write(plain); err != nil {
 				return
 			}
-			skip, left = 0, left-int64(len(plain))
-		}
-		if checkEOF {
-			var extra [1]byte
-			if k, _ := src.Read(extra[:]); k > 0 {
-				pw.CloseWithError(ErrSealBroken)
-				return
-			}
+			skip, left = 0, nextLeft
 		}
 		pw.Close()
 	}()
-	return pr, nil
+	return pr, done, nil
 }

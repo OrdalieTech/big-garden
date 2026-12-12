@@ -588,7 +588,7 @@ func TestTempPrepareAndCatchUp(t *testing.T) {
 	}
 	// Temp objects must not survive past Mutate.
 	var tempCount int
-	if err := f.d.conn.QueryRowContext(bg, "SELECT count(*) FROM sqlite_temp_schema WHERE name NOT LIKE 'sqlite_%'").Scan(&tempCount); err != nil || tempCount != 0 {
+	if err := f.d.conn.QueryRowContext(bg, "SELECT count(*) FROM sqlite_temp_schema WHERE name NOT GLOB 'sqlite_*'").Scan(&tempCount); err != nil || tempCount != 0 {
 		t.Fatalf("temp objects left after Mutate: %d (%v)", tempCount, err)
 	}
 	f.publish(t, false)

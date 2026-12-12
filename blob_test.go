@@ -692,3 +692,66 @@ func TestBlobEdgeValidationAndChunkCacheAccounting(t *testing.T) {
 		t.Fatal("Import succeeded on closed Node")
 	}
 }
+
+// TestBlobSetFileAliasingAndEmptyFileAndBadArchive covers:
+// 1. Reusing the same Blob variable across multiple SetFile calls in one Tx.
+// 2. Committing an empty (0-byte) file (non-NULL chunks column).
+// 3. Corrupt tar header after snapshot.ltx returning CodeCorrupt without nil-hdr panic.
+func TestBlobSetFileAliasingAndEmptyFileAndBadArchive(t *testing.T) {
+	mem := storetest.NewMem()
+	n := testNode(t, mem, "a", nil)
+	ref, _, err := n.Create(bg, "k", newReq(t, "c0", 1), createKV)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b1, err := n.PutBlob(bg, ref, strings.NewReader("first-file"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b2, err := n.PutBlob(bg, ref, strings.NewReader("second-file"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	empty, err := n.PutBlob(bg, ref, strings.NewReader(""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := n.Update(bg, ref, newReq(t, "u0", 1), func(tx *Tx) ([]byte, error) {
+		cur := b1
+		if err := tx.SetFile("a", &cur); err != nil {
+			return nil, err
+		}
+		cur = b2 // overwrite local variable before second SetFile
+		if err := tx.SetFile("b", &cur); err != nil {
+			return nil, err
+		}
+		return nil, tx.SetFile("empty", &empty)
+	}); err != nil {
+		t.Fatalf("Update SetFile aliasing/empty: %v", err)
+	}
+	for name, want := range map[string]string{"a": "first-file", "b": "second-file", "empty": ""} {
+		f, ok := fileOf(t, n, ref, name)
+		if !ok {
+			t.Fatalf("missing file %s", name)
+		}
+		rc, err := n.OpenBlob(bg, ref, f)
+		if err != nil {
+			t.Fatalf("OpenBlob(%s): %v", name, err)
+		}
+		got, err := io.ReadAll(rc)
+		rc.Close()
+		if err != nil || string(got) != want {
+			t.Fatalf("file %s = %q (err=%v), want %q", name, got, err, want)
+		}
+	}
+
+	// Build a valid export then corrupt the end-of-archive zero block so tr.Next returns (nil, err).
+	var arch bytes.Buffer
+	if _, err := n.Export(bg, ref, &arch); err != nil {
+		t.Fatal(err)
+	}
+	raw := arch.Bytes()
+	raw[len(raw)-1024] = 0x7f // break tar header after snapshot.ltx
+	_, _, err = n.Import(bg, "bad-tar", newReq(t, "imp-bad", 1), bytes.NewReader(raw))
+	wantCode(t, err, CodeCorrupt)
+}

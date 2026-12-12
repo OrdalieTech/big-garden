@@ -78,14 +78,17 @@ func (n *Node) Takeover(ctx context.Context, observed Route) (Route, error) {
 		}
 		if e.db == nil {
 			if err := n.activate(ctx, e, e.h, e.etag); err != nil {
-				if pe, ok := err.(*Error); ok && pe.Route == nil { // fresh Errors only: never shared
+				if pe, ok := err.(*Error); ok && pe.Route == nil && e.h != nil { // fresh Errors only: never shared
 					pe.Route = routeOf(e.h)
 				}
 				return Route{}, err
 			}
 		}
-		if !n.mine(e.h) { // activation restarted on a newer head owned by another session
-			r := routeOf(e.h)
+		if e.h == nil || !n.mine(e.h) { // activation restarted on a newer head owned by another session
+			var r *Route
+			if e.h != nil {
+				r = routeOf(e.h)
+			}
 			e.discard()
 			return Route{}, &Error{Code: CodeRouteChanged, Route: r, Message: "the head changed during activation"}
 		}

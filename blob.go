@@ -2,6 +2,7 @@ package garden
 
 import (
 	"bytes"
+	"container/list"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -86,6 +87,9 @@ func (c *chunker) Write(p []byte) (int, error) {
 func (c *chunker) close() {
 	if c.in > 0 {
 		c.f.Chunks = c.part.Sum(c.f.Chunks)
+	}
+	if c.f.Chunks == nil {
+		c.f.Chunks = []byte{} // non-nil so SQLite binds empty BLOB instead of NULL
 	}
 	c.f.SHA256 = [32]byte(c.whole.Sum(nil))
 }
@@ -198,9 +202,10 @@ func (n *Node) PutBlob(ctx context.Context, ref Ref, r io.Reader) (Blob, error) 
 	}
 	failpoint("blob.after")
 	n.mu.Lock()
-	n.uploads[key] = upload{epoch, n.now()} // never fresh: the sweep takes it if it landed
 	if err == nil {
 		n.uploads[key] = upload{epoch, n.now().Add(blobLinkWindow)}
+	} else {
+		delete(n.uploads, key) // never fresh: sweep deletes it if it landed, no leaked map entry
 	}
 	n.mu.Unlock()
 	if err != nil {
@@ -232,7 +237,8 @@ func (t *Tx) SetFile(name string, b *Blob) error {
 	case b.spool != "":
 		*t.born = append(*t.born, *b)
 	}
-	return t.t.SetFile(name, &b.f)
+	f := b.f // copy descriptor so caller reusing &b cannot alias earlier SetFile calls
+	return t.t.SetFile(name, &f)
 }
 
 // File returns the file name of the image read. Application SQL may also
@@ -258,6 +264,9 @@ func file(ctx context.Context, query func(context.Context, string, []any, func(*
 			ok = true
 			if err := rows.Scan(&b.f.Object, &b.f.Size, &sum, &b.f.Chunks, &b.f.Inline); err != nil {
 				return err
+			}
+			if len(sum) != 32 {
+				return newError(CodeCorrupt, "invalid blob sha256", nil)
 			}
 			b.f.SHA256 = [32]byte(sum)
 			return nil
@@ -428,14 +437,15 @@ func (r *blobReader) Close() error {
 // by the Node's sessions, within a quarter of CacheBytes. A chunk is checked
 // again on every hit, so a damaged file is dropped, never served.
 type cachedChunk struct {
-	used time.Time
+	sum  [32]byte
 	size int64
 }
 
 type chunkCache struct {
 	mu    sync.Mutex
 	dir   string
-	used  map[[32]byte]cachedChunk
+	used  map[[32]byte]*list.Element
+	lru   *list.List // front = most recently used, back = eviction victim
 	bytes int64
 }
 
@@ -451,11 +461,10 @@ func (n *Node) cached(sum [32]byte) []byte {
 		return nil
 	}
 	c.mu.Lock()
-	if ent, ok := c.used[sum]; ok {
-		ent.used = time.Now()
-		c.used[sum] = ent
+	if el, ok := c.used[sum]; ok {
+		c.lru.MoveToFront(el)
 	} else {
-		c.used[sum] = cachedChunk{used: time.Now(), size: int64(len(b))}
+		c.used[sum] = c.lru.PushFront(cachedChunk{sum: sum, size: int64(len(b))})
 		c.bytes += int64(len(b))
 	}
 	c.mu.Unlock()
@@ -473,30 +482,32 @@ func (n *Node) keep(sum [32]byte, b []byte) {
 		os.Remove(tmp.Name())
 		return
 	}
+	var evict []string
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	if _, ok := c.used[sum]; !ok {
+	if el, ok := c.used[sum]; ok {
+		c.lru.MoveToFront(el)
+	} else {
+		c.used[sum] = c.lru.PushFront(cachedChunk{sum: sum, size: int64(len(b))})
 		c.bytes += int64(len(b))
 	}
-	c.used[sum] = cachedChunk{used: time.Now(), size: int64(len(b))}
-	for c.bytes > n.cfg.Limits.CacheBytes/4 && len(c.used) > 1 { // least recently used first
-		var old [32]byte
-		var at time.Time
-		for s, ent := range c.used {
-			if at.IsZero() || ent.used.Before(at) {
-				old, at = s, ent.used
-			}
-		}
-		os.Remove(filepath.Join(c.dir, hex.EncodeToString(old[:])))
-		c.bytes -= c.used[old].size
-		delete(c.used, old)
+	for c.bytes > n.cfg.Limits.CacheBytes/4 && c.lru.Len() > 1 { // least recently used first, O(1)
+		back := c.lru.Back()
+		ent := back.Value.(cachedChunk)
+		c.lru.Remove(back)
+		delete(c.used, ent.sum)
+		c.bytes -= ent.size
+		evict = append(evict, filepath.Join(c.dir, hex.EncodeToString(ent.sum[:])))
+	}
+	c.mu.Unlock()
+	for _, p := range evict {
+		os.Remove(p)
 	}
 }
 
 // openChunks indexes the chunks earlier sessions left.
 func (n *Node) openChunks() error {
 	c := &n.chunks
-	c.dir, c.used = filepath.Join(n.cfg.CacheDir, "chunks"), map[[32]byte]cachedChunk{}
+	c.dir, c.used, c.lru = filepath.Join(n.cfg.CacheDir, "chunks"), map[[32]byte]*list.Element{}, list.New()
 	if err := os.MkdirAll(c.dir, 0o700); err != nil {
 		return newError(CodeUnavailable, "chunk cache dir", err)
 	}
@@ -508,7 +519,8 @@ func (n *Node) openChunks() error {
 			os.Remove(filepath.Join(c.dir, d.Name()))
 			continue
 		}
-		c.used[sum], c.bytes = cachedChunk{used: info.ModTime(), size: info.Size()}, c.bytes+info.Size()
+		c.used[sum] = c.lru.PushBack(cachedChunk{sum: sum, size: info.Size()})
+		c.bytes += info.Size()
 	}
 	return nil
 }
