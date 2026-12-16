@@ -448,7 +448,16 @@ func applyDecoder(ctx context.Context, f *os.File, img Image, ref head.Ref, dec 
 	}
 	sum, count := ltx.Checksum(img.Checksum), img.PageCount
 	var ph ltx.PageHeader
-	data, old := make([]byte, pageSize), make([]byte, pageSize)
+	// Snapshots are contiguous except for SQLite's lock page. Decode up to
+	// 32 pages directly into one write, flushing before that hole. Deltas
+	// still replace individual pages after checking their old contents.
+	const batchPages = 32
+	batch := 1
+	if snapshot && hd.Commit >= batchPages {
+		batch = batchPages
+	}
+	block, old := make([]byte, batch*pageSize), make([]byte, pageSize)
+	used := 0
 	prev, grown, carried := uint32(0), uint32(0), uint32(0)
 	dropCache := snapshot && int64(hd.Commit)*pageSize > dropWindowBytes
 	var dropper writeDropper
@@ -456,6 +465,7 @@ func applyDecoder(ctx context.Context, f *os.File, img Image, ref head.Ref, dec 
 		dropper = newWriteDropper(f)
 	}
 	for {
+		data := block[used : used+pageSize]
 		err := dec.DecodePage(&ph, data)
 		if err == io.EOF {
 			break
@@ -474,18 +484,22 @@ func applyDecoder(ctx context.Context, f *os.File, img Image, ref head.Ref, dec 
 		if err == nil && ph.Pgno <= count {
 			err = xorPage(&sum, f, ph.Pgno, old)
 		}
-		if err == nil {
-			_, err = f.WriteAt(data, int64(ph.Pgno-1)*pageSize)
-		}
 		if err != nil {
 			return img, 0, err
+		}
+		used += pageSize
+		if used == len(block) || ph.Pgno == hd.Commit || ph.Pgno+1 == ltx.LockPgno(pageSize) {
+			if _, err := f.WriteAt(block[:used], int64(ph.Pgno)*pageSize-int64(used)); err != nil {
+				return img, 0, err
+			}
+			used = 0
 		}
 		sum ^= ltx.ChecksumPage(ph.Pgno, data)
 		prev, carried = ph.Pgno, carried+1
 		if ph.Pgno > count {
 			grown++
 		}
-		if dropCache {
+		if dropCache && used == 0 {
 			dropper.advance(int64(ph.Pgno) * pageSize)
 		}
 	}
@@ -523,19 +537,18 @@ func applyDecoder(ctx context.Context, f *os.File, img Image, ref head.Ref, dec 
 // frames to ltx.Decoder: it bounds every frame size to maxFrame, bounds total
 // bytes to limit, and hashes every byte read for SHA-256 verification.
 type streamGuard struct {
-	br     *bufio.Reader
-	h      hash.Hash
-	n      int64
-	limit  int64
-	srcErr error // first non-EOF error from the underlying stream
-	stage  int   // 0: header, 1: frames, 2: trailer
-	frames int
-	buf    []byte
-	off    int
+	br      *bufio.Reader
+	h       hash.Hash
+	n       int64
+	limit   int64
+	srcErr  error // first non-EOF error from the underlying stream
+	frame   int   // -1 for the LTX header, then zero-based page frames
+	left    int   // unread bytes of the validated frame
+	trailer bool
 }
 
 func newStreamGuard(r io.Reader, limit uint64) *streamGuard {
-	sg := &streamGuard{h: sha256.New(), limit: int64(limit)}
+	sg := &streamGuard{h: sha256.New(), limit: int64(limit), frame: -1}
 	sg.br = bufio.NewReaderSize(&guardSrc{r: r, sg: sg}, 64<<10)
 	return sg
 }
@@ -565,72 +578,54 @@ func (g *guardSrc) Read(p []byte) (int, error) {
 }
 
 func (sg *streamGuard) Read(p []byte) (int, error) {
-	if sg.off < len(sg.buf) {
-		n := copy(p, sg.buf[sg.off:])
-		sg.off += n
-		return n, nil
+	if sg.left == 0 {
+		if sg.trailer {
+			return sg.br.Read(p)
+		}
+		size, err := frameSize(sg.br, sg.frame)
+		if err != nil {
+			return 0, err
+		}
+		sg.frame++
+		sg.left, sg.trailer = size, size == ltx.PageHeaderSize
 	}
-	if sg.stage == 2 {
-		return sg.br.Read(p)
-	}
-	if err := sg.fill(); err != nil {
-		return 0, err
-	}
-	n := copy(p, sg.buf[sg.off:])
-	sg.off += n
-	return n, nil
+	n, err := sg.br.Read(p[:min(len(p), sg.left)])
+	sg.left -= n
+	return n, err
 }
 
-func (sg *streamGuard) fill() error {
-	sg.off = 0
-	if sg.stage == 0 {
-		sg.buf = growBuf(sg.buf, ltx.HeaderSize)
-		if _, err := io.ReadFull(sg.br, sg.buf); err != nil {
-			return err
+// frameSize validates the next frame before the decoder sees any of it.
+// Peek borrows the existing read buffer without allocating per page.
+func frameSize(br *bufio.Reader, frame int) (int, error) {
+	if frame < 0 {
+		b, err := br.Peek(ltx.HeaderSize)
+		if err != nil {
+			return 0, err
 		}
 		var hd ltx.Header
-		if err := hd.UnmarshalBinary(sg.buf); err != nil {
-			return fmt.Errorf("%w: %v", ErrCorrupt, err)
-		}
-		sg.stage = 1
-		return nil
+		return ltx.HeaderSize, hd.UnmarshalBinary(b)
 	}
-	var hdr [ltx.PageHeaderSize]byte
-	if _, err := io.ReadFull(sg.br, hdr[:]); err != nil {
-		return err
+	hdr, err := br.Peek(ltx.PageHeaderSize)
+	if err != nil {
+		return 0, err
 	}
 	var zero [ltx.PageHeaderSize]byte
-	if hdr == zero {
-		sg.buf = append(sg.buf[:0], hdr[:]...)
-		sg.stage = 2
-		return nil
+	if bytes.Equal(hdr, zero[:]) {
+		return ltx.PageHeaderSize, nil
 	}
-	if sg.frames >= head.MaxPages || binary.BigEndian.Uint16(hdr[4:]) != ltx.PageHeaderFlagSize {
-		return fmt.Errorf("%w: unexpected page frame %d", ErrCorrupt, sg.frames)
+	if frame >= head.MaxPages || binary.BigEndian.Uint16(hdr[4:]) != ltx.PageHeaderFlagSize {
+		return 0, fmt.Errorf("unexpected page frame %d", frame)
 	}
-	var sz [4]byte
-	if _, err := io.ReadFull(sg.br, sz[:]); err != nil {
-		return err
+	const prefix = ltx.PageHeaderSize + 4
+	b, err := br.Peek(prefix)
+	if err != nil {
+		return 0, err
 	}
-	size := binary.BigEndian.Uint32(sz[:])
+	size := binary.BigEndian.Uint32(b[ltx.PageHeaderSize:])
 	if size == 0 || size > maxFrame {
-		return fmt.Errorf("%w: page frame of %d bytes", ErrCorrupt, size)
+		return 0, fmt.Errorf("page frame of %d bytes", size)
 	}
-	sg.frames++
-	sg.buf = growBuf(sg.buf, ltx.PageHeaderSize+4+int(size))
-	copy(sg.buf, hdr[:])
-	copy(sg.buf[ltx.PageHeaderSize:], sz[:])
-	if _, err := io.ReadFull(sg.br, sg.buf[ltx.PageHeaderSize+4:]); err != nil {
-		return err
-	}
-	return nil
-}
-
-func growBuf(b []byte, n int) []byte {
-	if cap(b) < n {
-		return make([]byte, n)
-	}
-	return b[:n]
+	return prefix + int(size), nil
 }
 
 func (sg *streamGuard) classify(err error) error {
@@ -701,33 +696,12 @@ func checkObject(r io.ReaderAt, ref head.Ref) error {
 // frames walks the header and page frames of an LTX v3 stream, requiring
 // block-format frames whose sizes are within maxFrame.
 func frames(br *bufio.Reader) error {
-	var zero [ltx.PageHeaderSize]byte
-	b := make([]byte, ltx.HeaderSize)
-	if _, err := io.ReadFull(br, b); err != nil {
-		return err
-	}
-	var hd ltx.Header
-	if err := hd.UnmarshalBinary(b); err != nil {
-		return err
-	}
-	for n := 0; ; n++ {
-		if _, err := io.ReadFull(br, b[:ltx.PageHeaderSize]); err != nil {
+	for i := -1; ; i++ {
+		size, err := frameSize(br, i)
+		if err != nil {
 			return err
 		}
-		if bytes.Equal(b[:ltx.PageHeaderSize], zero[:]) {
-			return nil
-		}
-		if n >= head.MaxPages || binary.BigEndian.Uint16(b[4:]) != ltx.PageHeaderFlagSize {
-			return fmt.Errorf("unexpected page frame %d", n)
-		}
-		if _, err := io.ReadFull(br, b[:4]); err != nil {
-			return err
-		}
-		size := binary.BigEndian.Uint32(b[:4])
-		if size == 0 || size > maxFrame {
-			return fmt.Errorf("page frame of %d bytes", size)
-		}
-		if _, err := br.Discard(int(size)); err != nil {
+		if _, err := br.Discard(size); err != nil || size == ltx.PageHeaderSize {
 			return err
 		}
 	}

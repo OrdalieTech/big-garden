@@ -3,14 +3,86 @@ package engine
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"io"
 	"os"
 	"path/filepath"
 	"testing"
+	"testing/iotest"
 
 	"github.com/OrdalieTech/big-garden/internal/head"
+	"github.com/superfly/ltx"
 )
+
+func TestRestoreStreamBatches(t *testing.T) {
+	f := newFixture(t, 1000)
+	f.mutate(t, "CREATE TABLE t(id INTEGER PRIMARY KEY, v BLOB)")
+	f.mutate(t, "INSERT INTO t(v) SELECT randomblob(3000) FROM (WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c WHERE i < 75) SELECT i FROM c)")
+	snapshot := f.publish(t, true)
+	f.mutate(t, "UPDATE t SET v = randomblob(2700) WHERE id IN (1, 37, 75)")
+	delta := f.publish(t, false)
+	path := filepath.Join(f.dir, "restored")
+	open := func(ref head.Ref) (io.ReadCloser, error) {
+		b := f.objs[0]
+		if ref == delta.Ref {
+			b = f.objs[1]
+		}
+		return io.NopCloser(iotest.OneByteReader(bytes.NewReader(b))), nil
+	}
+	d, pages, err := RestoreStream(bg, plain, path, 1000, &f.head, open)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Discard()
+	if len(pages) != 2 || pages[0] != snapshot.Pages || pages[1] != delta.Pages {
+		t.Fatalf("page counts %v", pages)
+	}
+	want, err := os.ReadFile(f.d.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("restored bytes differ from published image: %v", err)
+	}
+}
+
+func TestRestoreStreamRejects(t *testing.T) {
+	f := newFixture(t, 1000)
+	f.mutate(t, "CREATE TABLE t(id INTEGER PRIMARY KEY)")
+	f.publish(t, true)
+	b := f.objs[0]
+	frame, header, empty := bytes.Clone(b), bytes.Clone(b), bytes.Clone(b)
+	binary.BigEndian.PutUint32(frame[ltx.HeaderSize+ltx.PageHeaderSize:], maxFrame+1)
+	header[0] ^= 1
+	clear(empty[12:16]) // LTX commit page count
+	dropped := errors.New("connection dropped")
+	for _, tc := range []struct {
+		name  string
+		input io.Reader
+		want  error
+	}{
+		{"oversized frame", bytes.NewReader(frame), ErrCorrupt},
+		{"bad header", bytes.NewReader(header), ErrCorrupt},
+		{"zero pages", bytes.NewReader(empty), ErrCorrupt},
+		{"short prefix", bytes.NewReader(b[:ltx.HeaderSize+ltx.PageHeaderSize+2]), ErrCorrupt},
+		{"short trailer", bytes.NewReader(b[:len(b)-1]), ErrCorrupt},
+		{"extra bytes", io.MultiReader(bytes.NewReader(b), bytes.NewReader([]byte{1})), ErrCorrupt},
+		{"header read error", io.MultiReader(bytes.NewReader(b[:4]), iotest.ErrReader(dropped)), dropped},
+		{"frame read error", io.MultiReader(bytes.NewReader(b[:ltx.HeaderSize+2]), iotest.ErrReader(dropped)), dropped},
+	} {
+		path := filepath.Join(f.dir, "restored")
+		_, _, err := RestoreStream(bg, plain, path, 1000, &f.head, func(head.Ref) (io.ReadCloser, error) {
+			return io.NopCloser(tc.input), nil
+		})
+		if !errors.Is(err, tc.want) {
+			t.Errorf("%s: expected %v, got %v", tc.name, tc.want, err)
+		}
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("%s: partial image retained: %v", tc.name, err)
+		}
+	}
+}
 
 // TestRestoreRejects tampers with every input Restore and Compact trust and
 // requires an ErrCorrupt failure that leaves no file behind.

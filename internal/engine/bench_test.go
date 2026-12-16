@@ -1,10 +1,49 @@
 package engine
 
 import (
+	"bytes"
 	"fmt"
 	"io"
+	"os"
 	"testing"
 )
+
+// BenchmarkApplyStream isolates a cold snapshot restore from the network and
+// SQLite startup. Four thousand pages are enough to exercise write batching.
+func BenchmarkApplyStream(b *testing.B) {
+	const n = 4096
+	var src bytes.Buffer
+	e, err := newEncoder(&src, n, 1, 1, 0)
+	if err != nil {
+		b.Fatal(err)
+	}
+	data := make([]byte, pageSize)
+	for p := uint32(1); p <= n; p++ {
+		data[0] = byte(p)
+		if err := e.page(p, data); err != nil {
+			b.Fatal(err)
+		}
+	}
+	o, err := e.close()
+	if err != nil {
+		b.Fatal(err)
+	}
+	f, err := os.CreateTemp(b.TempDir(), "image")
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer f.Close()
+	b.SetBytes(n * pageSize)
+	b.ResetTimer()
+	for range b.N {
+		if err := f.Truncate(0); err != nil {
+			b.Fatal(err)
+		}
+		if _, pages, err := applyStream(b.Context(), f, Image{}, o.Ref, bytes.NewReader(src.Bytes())); err != nil || pages != n {
+			b.Fatalf("pages=%d err=%v", pages, err)
+		}
+	}
+}
 
 // benchDelta measures Delta (capture plus encoding) for a one-row update
 // that rewrites one application page, in a database of about size bytes.
