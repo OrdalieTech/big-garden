@@ -8,6 +8,7 @@
 package engine
 
 import (
+	"bufio"
 	"context"
 	"database/sql"
 	"database/sql/driver"
@@ -22,6 +23,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/OrdalieTech/big-garden/internal/head"
 	"github.com/superfly/ltx"
@@ -946,6 +948,34 @@ func removeFiles(path string) error {
 // fileImage computes the image of a whole database file (activation and
 // genesis only: a full scan).
 func fileImage(f *os.File, seq uint64) (Image, error) {
+	return scanImage(context.Background(), f, seq, 0)
+}
+
+// checksumReader supplies one buffered MiB at a time. Charge elapsed disk
+// and checksum time against the interval. A slow read earns no burst credit.
+type checksumReader struct {
+	ctx      context.Context
+	src      io.Reader
+	interval time.Duration
+	next     time.Time
+}
+
+func (r *checksumReader) Read(b []byte) (int, error) {
+	if pause := time.Until(r.next); pause > 0 {
+		select {
+		case <-time.After(pause):
+		case <-r.ctx.Done():
+			return 0, r.ctx.Err()
+		}
+	}
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	r.next = time.Now().Add(r.interval)
+	return r.src.Read(b)
+}
+
+func scanImage(ctx context.Context, f *os.File, seq uint64, mibPerSecond int) (Image, error) {
 	st, err := f.Stat()
 	if err != nil {
 		return Image{}, err
@@ -953,6 +983,10 @@ func fileImage(f *os.File, seq uint64) (Image, error) {
 	if st.Size()%pageSize != 0 || st.Size()/pageSize > head.MaxPages {
 		return Image{}, fmt.Errorf("%w: file size %d", ErrCorrupt, st.Size())
 	}
-	sum, err := ltx.ChecksumReader(io.NewSectionReader(f, 0, st.Size()), pageSize)
+	var reader io.Reader = io.NewSectionReader(f, 0, st.Size())
+	if mibPerSecond > 0 && st.Size() > 1<<20 {
+		reader = bufio.NewReaderSize(&checksumReader{ctx: ctx, src: reader, interval: time.Second / time.Duration(mibPerSecond)}, 1<<20)
+	}
+	sum, err := ltx.ChecksumReader(reader, pageSize)
 	return Image{seq, uint32(st.Size() / pageSize), head.Checksum(sum)}, err
 }

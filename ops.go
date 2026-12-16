@@ -157,7 +157,7 @@ func (n *Node) owned(ctx context.Context, e *entity, ref Ref, t0 time.Time) erro
 	}
 	h, etag := e.h, e.etag
 	if e.db != nil && e.unverified {
-		if e.db.Verify(ctx, h) == nil {
+		if e.db.Verify(ctx, h, 0) == nil {
 			e.unverified = false
 		} else {
 			e.discard()
@@ -690,8 +690,17 @@ func (n *Node) syncFollower(ctx context.Context, e *entity, ref Ref) error {
 					return nil
 				}
 			}
-			verifyErr := oldDB.Verify(ctx, cur)
+			// A single stream can still fill a block device. Pace large
+			// background scans on nodes configured for serial recovery.
+			rate := 0
+			if n.cfg.Limits.Recoveries == 1 && int64(cur.PageCount)*head.PageSize > 32<<20 {
+				rate = 64 // MiB/s
+			}
+			verifyErr := oldDB.Verify(ctx, cur, rate)
 			n.verifyWarm.Unlock()
+			if ctx.Err() != nil {
+				return storeError(ctx.Err())
+			}
 			if verifyErr == nil {
 				e.unverified = false
 			} else {

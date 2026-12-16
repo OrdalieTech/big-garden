@@ -193,8 +193,8 @@ func OpenWarm(ctx context.Context, drv *Driver, path string, maxPages uint32, h 
 
 // Verify runs the cold-restore gate (full-file checksum, _state_meta,
 // schema check and integrity_check up to 256 MiB) on an already-open DB.
-func (d *DB) Verify(ctx context.Context, h *head.Head) error {
-	full, err := fileImage(d.main, h.Sequence)
+func (d *DB) Verify(ctx context.Context, h *head.Head, mibPerSecond int) error {
+	full, err := scanImage(ctx, d.main, h.Sequence, mibPerSecond)
 	if err != nil {
 		return err
 	}
