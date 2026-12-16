@@ -41,6 +41,7 @@ type Node struct {
 	warmUsed   int64               // sum of the warm files' bytes, under wmu
 	warmDir    string
 	reserved   int64         // cache bytes reserved by activations in progress
+	verifyWarm gate          // background checksum scans, independent of cold activation
 	recoveries chan struct{} // one token per activation in progress (Limits.Recoveries)
 	staging    atomic.Int64  // bytes of objects being uploaded (Stats)
 	logged     atomic.Int64  // unix nanos of the last log line (rate limit)
@@ -95,7 +96,7 @@ func open(ctx context.Context, cfg Config, st store.Store) (*Node, error) {
 		st, _ = store.Sealed(st, cfg.Key) // validated: 32 bytes
 	}
 	n := &Node{cfg: cfg, st: limited{st, make(chan struct{}, cfg.Limits.InflightStorage), &[4]atomic.Int64{}}, entities: map[string]*entity{}, refs: map[string]Ref{}, uploads: map[string]upload{}, unborn: map[string]spooledBlob{}, offGate: 16 << 20 / head.PageSize, now: time.Now,
-		recoveries: make(chan struct{}, cfg.Limits.Recoveries)}
+		recoveries: make(chan struct{}, cfg.Limits.Recoveries), verifyWarm: make(gate, cfg.Limits.Recoveries)}
 	var err error
 	if n.drv, err = engine.NewDriver(cfg.Extend); err != nil {
 		return nil, invalid("Config.Extend: " + err.Error())

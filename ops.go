@@ -675,7 +675,24 @@ func (n *Node) syncFollower(ctx context.Context, e *entity, ref Ref) error {
 	if oldDB != nil && oldDB.Published() == imageOf(cur) {
 		verified := true
 		if e.unverified {
-			if oldDB.Verify(ctx, cur) == nil {
+			// Limit background scans separately from cold restores. While
+			// queued, leave the entity available to strong reads and writes.
+			if !n.verifyWarm.TryLock() {
+				e.mu.Unlock()
+				err := n.verifyWarm.lock(ctx)
+				e.mu.Lock()
+				if err != nil {
+					return storeError(err)
+				}
+				// Foreground work may have replaced or verified the image.
+				if e.db != oldDB || e.h != oldH || !e.unverified || e.unresolved != nil {
+					n.verifyWarm.Unlock()
+					return nil
+				}
+			}
+			verifyErr := oldDB.Verify(ctx, cur)
+			n.verifyWarm.Unlock()
+			if verifyErr == nil {
 				e.unverified = false
 			} else {
 				verified = false

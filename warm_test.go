@@ -1,6 +1,7 @@
 package garden
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -457,5 +458,76 @@ func TestWarmHintDamagedHeadDoesNotPoisonS3(t *testing.T) {
 	cold := warmNode(t, mem, "cold", t.TempDir(), nil)
 	if got := readAll(t, cold, ref); got["k0"] != "v1" {
 		t.Fatalf("cold restore got %q, want v1", got["k0"])
+	}
+}
+
+func TestWarmVerificationBound(t *testing.T) {
+	mem, dir := storetest.NewMem(), t.TempDir()
+	n := warmNode(t, mem, "a", dir, nil)
+	ref, _, err := n.Create(bg, "warm", newReq(t, "create", 1), createKV)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = n.Close(bg); err != nil {
+		t.Fatal(err)
+	}
+	n = warmNode(t, mem, "a", dir, func(l *Limits) { l.Recoveries = 1 })
+	if cap(n.verifyWarm) != 1 {
+		t.Fatal("warm verification does not respect Recoveries")
+	}
+	n.verifyWarm.Lock()
+	before := lastSeq(mem)
+	read := func() {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(bg, 2*time.Second)
+		defer cancel()
+		if _, err := n.ReadStale(ctx, ref, 1, time.Hour, func(v *View) ([]byte, error) { return nil, nil }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read()
+	e, err := n.entity(ref.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer n.drop(e)
+	for deadline := time.Now().Add(2 * time.Second); ; {
+		if lastSeq(mem) > before && e.mu.TryLock() {
+			e.mu.Unlock()
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("background verifier did not yield the entity lock")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	read()
+	if _, valid := e.validAge(); valid {
+		t.Fatal("admitted an unverified image")
+	}
+	select {
+	case n.recoveries <- struct{}{}:
+		<-n.recoveries
+	default:
+		t.Fatal("verification consumed the cold recovery slot")
+	}
+	// A foreground writer must not wait for another key's disk scan.
+	ctx, cancel := context.WithTimeout(bg, 2*time.Second)
+	defer cancel()
+	if _, err := n.Update(ctx, ref, newReq(t, "update", 1), put("k", "new")); err != nil {
+		t.Fatal(err)
+	}
+	n.verifyWarm.Unlock()
+	for deadline := time.Now().Add(2 * time.Second); ; {
+		if !e.refreshing.Load() {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("queued verification did not finish")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if got := readAll(t, n, ref); got["k"] != "new" {
+		t.Fatalf("queued scan lost a foreground update: %v", got)
 	}
 }
