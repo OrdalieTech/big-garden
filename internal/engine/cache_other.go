@@ -6,6 +6,8 @@ import "os"
 
 const dropWindowBytes = 64 << 20
 
+func dropCopyWindow(*os.File, int64) {}
+
 type writeDropper struct{}
 
 func newWriteDropper(*os.File) writeDropper { return writeDropper{} }

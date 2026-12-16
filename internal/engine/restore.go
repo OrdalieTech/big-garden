@@ -327,10 +327,15 @@ func (d *DB) CatchUpCopy(ctx context.Context, stagePath string, maxPages uint32,
 // copyFileCtx copies src into dst in 32 MiB chunks (allowing kernel
 // copy_file_range while honoring ctx cancellation between chunks).
 func copyFileCtx(ctx context.Context, dst, src *os.File) error {
-	const chunk = 32 << 20
-	for {
+	const chunk = dropWindowBytes / 2
+	for copied := int64(0); ; copied += chunk {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		// Trim only the staged copy. Leave the first and most recent
+		// chunks cached for the schema, metadata and pending delta.
+		if copied >= 4*chunk {
+			dropCopyWindow(dst, copied-3*chunk)
 		}
 		_, err := io.CopyN(dst, src, chunk)
 		if errors.Is(err, io.EOF) {
@@ -651,6 +656,16 @@ func (sg *streamGuard) verify(ref head.Ref) error {
 	return nil
 }
 
+// Read ahead on disk spools so LTX header, size and payload reads do not
+// each issue a syscall. Keep the section bound and bypass in-memory tails.
+func objectReader(r io.ReaderAt, n int64) io.Reader {
+	src := io.NewSectionReader(r, 0, n)
+	if _, disk := r.(*os.File); disk {
+		return bufio.NewReaderSize(src, 64<<10)
+	}
+	return src
+}
+
 // openObject verifies r against ref (checkObject), then decodes its LTX
 // header and checks it against ref. Callers only stream the pages, so the
 // decoder does not retain the page index (Close still validates it).
@@ -658,7 +673,7 @@ func openObject(r io.ReaderAt, ref head.Ref) (*ltx.Decoder, error) {
 	if err := checkObject(r, ref); err != nil {
 		return nil, err
 	}
-	dec := ltx.NewDecoder(io.NewSectionReader(r, 0, int64(ref.Bytes)))
+	dec := ltx.NewDecoder(objectReader(r, int64(ref.Bytes)))
 	dec.SetRetainPageIndex(false)
 	if err := dec.DecodeHeader(); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrCorrupt, err)
@@ -679,7 +694,7 @@ func checkObject(r io.ReaderAt, ref head.Ref) error {
 		return fmt.Errorf("%w: object of %d bytes", ErrCorrupt, ref.Bytes)
 	}
 	hw := hashWriter{w: io.Discard, h: sha256.New()}
-	br := bufio.NewReader(io.TeeReader(io.NewSectionReader(r, 0, int64(ref.Bytes)+1), &hw))
+	br := bufio.NewReader(io.TeeReader(objectReader(r, int64(ref.Bytes)+1), &hw))
 	err := frames(br)
 	if err == nil {
 		_, err = io.Copy(io.Discard, br)
@@ -756,7 +771,7 @@ func Compact(ctx context.Context, w io.Writer, refs []head.Ref, objs []io.Reader
 			return Object{}, fmt.Errorf("%w: object %d trailer differs from its reference", ErrCorrupt, i)
 		}
 		commit = dec.Header().Commit
-		inputs[i] = ctxReader{ctx, io.NewSectionReader(objs[i], 0, int64(ref.Bytes))}
+		inputs[i] = ctxReader{ctx, objectReader(objs[i], int64(ref.Bytes))}
 	}
 	out := hashWriter{w: w, h: sha256.New()}
 	bw := bufio.NewWriterSize(&out, 64<<10)

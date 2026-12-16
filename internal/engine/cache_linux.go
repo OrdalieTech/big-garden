@@ -10,6 +10,12 @@ import (
 
 const dropWindowBytes = 64 << 20
 
+// Only hint during background copies. Overlapping ranges allow Linux to
+// start flushing dirty pages, then release clean ones on the next pass.
+func dropCopyWindow(f *os.File, off int64) {
+	_ = unix.Fadvise(int(f.Fd()), off, dropWindowBytes, unix.FADV_DONTNEED)
+}
+
 // writeDropper asynchronously flushes and evicts sequential snapshot pages from
 // the OS page cache so restoring a multi-GiB dataset does not evict hot indexes.
 type writeDropper struct {

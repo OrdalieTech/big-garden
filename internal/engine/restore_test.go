@@ -2,6 +2,7 @@ package engine
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
@@ -14,6 +15,54 @@ import (
 	"github.com/OrdalieTech/big-garden/internal/head"
 	"github.com/superfly/ltx"
 )
+
+func TestCatchUpCopyFileSpool(t *testing.T) {
+	f := newFixture(t, 1000)
+	f.mutate(t, "CREATE TABLE t(v BLOB)")
+	f.publish(t, true)
+	live := f.restore(t)
+	f.mutate(t, "INSERT INTO t VALUES(randomblob(90000))")
+	delta := f.publish(t, false)
+	spool, err := os.CreateTemp(f.dir, "delta")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer spool.Close()
+	if _, err := spool.Write(append(f.objs[1], 0)); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(f.dir, "staged")
+	stage := func(ctx context.Context) (*DB, []uint32, error) {
+		return live.CatchUpCopy(ctx, path, 1000, &f.head, f.head.Deltas, []io.ReaderAt{spool})
+	}
+	canceled, cancel := context.WithCancel(bg)
+	cancel()
+	for _, tc := range []struct {
+		ctx  context.Context
+		want error
+	}{{canceled, context.Canceled}, {bg, ErrCorrupt}} {
+		if _, _, err := stage(tc.ctx); !errors.Is(err, tc.want) {
+			t.Fatalf("extra byte on disk: got %v, want %v", err, tc.want)
+		}
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("partial stage retained: %v", err)
+		}
+	}
+	if err := spool.Truncate(int64(delta.Ref.Bytes)); err != nil {
+		t.Fatal(err)
+	}
+	next, pages, err := stage(bg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer next.Discard()
+	if len(pages) != 1 || pages[0] != delta.Pages || next.Published() != f.d.Published() {
+		t.Fatalf("staged pages %v, image %+v", pages, next.Published())
+	}
+	if scalar(t, live.conn, "SELECT count(*) FROM t") != "0" || scalar(t, next.conn, "SELECT length(v) FROM t") != "90000" {
+		t.Fatal("unexpected live or staged image")
+	}
+}
 
 func TestRestoreStreamBatches(t *testing.T) {
 	f := newFixture(t, 1000)
