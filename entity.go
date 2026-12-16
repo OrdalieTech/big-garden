@@ -731,9 +731,15 @@ func (n *Node) objects(ctx context.Context, refs []head.Ref, h *head.Head, downl
 // tier either way; false means activate cold.
 func (n *Node) warmRestore(ctx context.Context, e *entity, h *head.Head, forRead bool) (*engine.DB, []uint32, bool) {
 	path := filepath.Join(n.dir, head.NewID().String()+".db")
-	w, ok := n.claimWarm(e.key, path)
-	if !ok {
-		return nil, nil, false
+	w, indexed := n.claimWarm(e.key, path)
+	if !indexed {
+		if !forRead || ctx.Err() != nil {
+			return nil, nil, false
+		}
+		var ok bool
+		if w, ok = n.claimLate(h, path); !ok {
+			return nil, nil, false
+		}
 	}
 	refs := links(h)
 	i := slices.IndexFunc(refs, func(r head.Ref) bool { return r.MaxSequence > w.Image.Sequence })
@@ -747,7 +753,7 @@ func (n *Node) warmRestore(ctx context.Context, e *entity, h *head.Head, forRead
 		pagesOK = pagesOK && known
 		pages = append(pages, p)
 	}
-	ok = pagesOK || forRead
+	ok := pagesOK || forRead
 	failpoint("warm.claim")
 	if ok && i > 0 && w.Image.Sequence <= h.Sequence {
 		objs, done, err := n.objects(ctx, refs[i:], h, &n.counters.activationBytes)
@@ -770,13 +776,17 @@ func (n *Node) warmRestore(ctx context.Context, e *entity, h *head.Head, forRead
 				if pagesOK {
 					allPages = append(pages, p...)
 				}
-				n.claimWarm(e.key, "")
+				if indexed { // late claims never clean up a peer's shared paths
+					n.claimWarm(e.key, "")
+				}
 				return db, allPages, true
 			}
 		}
 	}
 	os.Remove(path)
-	n.claimWarm(e.key, "")
+	if indexed {
+		n.claimWarm(e.key, "")
+	}
 	return nil, nil, false
 }
 

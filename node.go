@@ -462,6 +462,45 @@ func (n *Node) claimWarm(key, path string) (warmFile, bool) {
 	return w, ok && os.Rename(name+".db", path) == nil
 }
 
+// claimLate checks just this key when a peer parked it after Open. Called
+// only by the verified read path with space already reserved for h. A stale,
+// torn or larger hint cannot trigger an overlay or admit an oversized file.
+func (n *Node) claimLate(h *head.Head, path string) (warmFile, bool) {
+	name := filepath.Join(n.warmDir, filepath.Base(head.EntityDir(h.Key)))
+	db := name + ".db"
+	before, err := os.Lstat(db)
+	if err != nil || !before.Mode().IsRegular() || before.Size() != int64(h.PageCount)*head.PageSize || h.PageCount > n.maxPages() {
+		return warmFile{}, false
+	}
+	hint, err := os.Lstat(name + ".json")
+	if err != nil || !hint.Mode().IsRegular() || hint.Size() > 2*head.MaxHeadBytes {
+		return warmFile{}, false
+	}
+	f, err := os.OpenFile(name+".json", os.O_RDONLY|engine.NoFollow, 0)
+	if err != nil {
+		return warmFile{}, false
+	}
+	b, err := io.ReadAll(io.LimitReader(f, 2*head.MaxHeadBytes+1))
+	f.Close()
+	var w warmFile
+	if err != nil || len(b) > 2*head.MaxHeadBytes || json.Unmarshal(b, &w) != nil || w.Key != h.Key ||
+		w.Head == nil || w.Head.Namespace != n.ns || w.Head.Key != h.Key || w.Head.Incarnation != h.Incarnation ||
+		w.Head.Deleted || w.Head.Validate() != nil || w.Image != imageOf(h) || imageOf(w.Head) != w.Image {
+		return warmFile{}, false
+	}
+	if os.Rename(db, path) != nil {
+		return warmFile{}, false
+	}
+	// A competing claimant could have been followed by another park.
+	// Restore only if the shared name is vacant. Never replace a peer.
+	if got, err := os.Lstat(path); err != nil || !os.SameFile(before, got) || got.Size() != before.Size() {
+		os.Link(path, db)
+		os.Remove(path)
+		return warmFile{}, false
+	}
+	return w, true
+}
+
 // unclaimWarm puts back a file claimWarm moved to path.
 func (n *Node) unclaimWarm(key, path string, w warmFile) {
 	hash := filepath.Base(head.EntityDir(key))

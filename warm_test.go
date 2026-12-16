@@ -93,6 +93,104 @@ func takeOver(t *testing.T, n *Node, key string) {
 	}
 }
 
+func TestWarmAfterOpen(t *testing.T) {
+	for _, mode := range []string{"hit", "damaged", "wrong namespace", "wrong size", "two readers"} {
+		t.Run(mode, func(t *testing.T) {
+			mem, dir := storetest.NewMem(), t.TempDir()
+			owner := warmNode(t, mem, "owner", dir, nil)
+			ref, _, err := owner.Create(bg, "late", newReq(t, "create", 1), createKV)
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeN(t, owner, ref, 0, 3)
+			reader := warmNode(t, mem, "reader", dir, nil)
+			readers := []*Node{reader}
+			if mode == "two readers" {
+				readers = append(readers, warmNode(t, mem, "racer", dir, nil))
+			}
+			if err := owner.Close(bg); err != nil {
+				t.Fatal(err)
+			}
+			hash := filepath.Base(head.EntityDir(ref.Key))
+			name := filepath.Join(reader.warmDir, hash)
+			if reader.hasWarmHead(ref.Key, ref.Incarnation) || reader.warmSize(ref.Key) != 0 {
+				t.Fatal("late image should not be attached without verification")
+			}
+			switch mode {
+			case "damaged":
+				f, err := os.OpenFile(name+".db", os.O_RDWR, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var b [1]byte
+				if _, err := f.ReadAt(b[:], 3*head.PageSize+100); err != nil {
+					t.Fatal(err)
+				}
+				b[0] ^= 0xff
+				if _, err := f.WriteAt(b[:], 3*head.PageSize+100); err != nil {
+					t.Fatal(err)
+				}
+				if err := f.Close(); err != nil {
+					t.Fatal(err)
+				}
+			case "wrong namespace":
+				w := owner.warm[hash]
+				h := *w.Head
+				h.Namespace = head.NewID()
+				w.Head = &h
+				raw, err := json.Marshal(w)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(name+".json", raw, 0600); err != nil {
+					t.Fatal(err)
+				}
+			case "wrong size":
+				if err := os.Truncate(name+".db", reader.cfg.Limits.EntityBytes+head.PageSize); err != nil {
+					t.Fatal(err)
+				}
+			}
+			seq := lastSeq(mem)
+			start, done := make(chan struct{}), make(chan struct{})
+			for _, r := range readers {
+				go func() {
+					<-start
+					_, err := r.Read(bg, ref, 1, func(*View) ([]byte, error) { return nil, nil })
+					if err != nil {
+						t.Errorf("read: %v", err)
+					}
+					done <- struct{}{}
+				}()
+			}
+			close(start)
+			for range readers {
+				<-done
+			}
+			var hits uint64
+			for _, r := range readers {
+				wantRows(t, r, ref, 3)
+				s := r.Stats()
+				hits += s.WarmHits
+				if s.CacheBytes > r.cfg.Limits.CacheBytes || s.WarmEntities != 0 || s.Activations != 1 {
+					t.Fatalf("unexpected accounting %+v", s)
+				}
+			}
+			want := uint64(0)
+			if mode == "hit" || mode == "two readers" {
+				want = 1
+			}
+			if gets := objectGets(mem, seq); hits != want || (gets == 0) != (mode == "hit") {
+				t.Fatalf("hits=%d want %d, object GETs=%d", hits, want, gets)
+			}
+			if mode == "wrong size" || mode == "wrong namespace" {
+				if _, err := os.Stat(name + ".db"); err != nil {
+					t.Fatalf("ineligible file moved: %v", err)
+				}
+			}
+		})
+	}
+}
+
 func TestWarmTier(t *testing.T) {
 	plaintextOnly(t)
 	mem := storetest.NewMem()
