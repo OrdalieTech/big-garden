@@ -948,34 +948,50 @@ func removeFiles(path string) error {
 // fileImage computes the image of a whole database file (activation and
 // genesis only: a full scan).
 func fileImage(f *os.File, seq uint64) (Image, error) {
-	return scanImage(context.Background(), f, seq, 0)
+	return scanImage(context.Background(), f, seq, nil)
+}
+
+// ChecksumPace shares the same MiB budget across background and
+// recovery scans. Configure Interval before first use.
+type ChecksumPace struct {
+	Interval time.Duration
+	mu       sync.Mutex
+	next     time.Time
 }
 
 // checksumReader supplies one buffered MiB at a time. Charge elapsed disk
 // and checksum time against the interval. A slow read earns no burst credit.
 type checksumReader struct {
-	ctx      context.Context
-	src      io.Reader
-	interval time.Duration
-	next     time.Time
+	ctx  context.Context
+	src  io.Reader
+	pace *ChecksumPace
 }
 
 func (r *checksumReader) Read(b []byte) (int, error) {
-	if pause := time.Until(r.next); pause > 0 {
-		select {
-		case <-time.After(pause):
-		case <-r.ctx.Done():
-			return 0, r.ctx.Err()
-		}
-	}
-	if err := r.ctx.Err(); err != nil {
+	if err := r.pace.wait(r.ctx); err != nil {
 		return 0, err
 	}
-	r.next = time.Now().Add(r.interval)
 	return r.src.Read(b)
 }
 
-func scanImage(ctx context.Context, f *os.File, seq uint64, mibPerSecond int) (Image, error) {
+func (p *ChecksumPace) wait(ctx context.Context) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if pause := time.Until(p.next); pause > 0 {
+		select {
+		case <-time.After(pause):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	p.next = time.Now().Add(p.Interval)
+	return nil
+}
+
+func scanImage(ctx context.Context, f *os.File, seq uint64, pace *ChecksumPace) (Image, error) {
 	st, err := f.Stat()
 	if err != nil {
 		return Image{}, err
@@ -984,8 +1000,8 @@ func scanImage(ctx context.Context, f *os.File, seq uint64, mibPerSecond int) (I
 		return Image{}, fmt.Errorf("%w: file size %d", ErrCorrupt, st.Size())
 	}
 	var reader io.Reader = io.NewSectionReader(f, 0, st.Size())
-	if mibPerSecond > 0 && st.Size() > 1<<20 {
-		reader = bufio.NewReaderSize(&checksumReader{ctx: ctx, src: reader, interval: time.Second / time.Duration(mibPerSecond)}, 1<<20)
+	if pace != nil && st.Size() > 1<<20 {
+		reader = bufio.NewReaderSize(&checksumReader{ctx: ctx, src: reader, pace: pace}, 1<<20)
 	}
 	sum, err := ltx.ChecksumReader(reader, pageSize)
 	return Image{seq, uint32(st.Size() / pageSize), head.Checksum(sum)}, err

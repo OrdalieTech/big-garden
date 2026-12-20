@@ -1,6 +1,7 @@
 package garden
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/OrdalieTech/big-garden/internal/head"
@@ -627,5 +629,98 @@ func TestWarmVerificationBound(t *testing.T) {
 	}
 	if got := readAll(t, n, ref); got["k"] != "new" {
 		t.Fatalf("queued scan lost a foreground update: %v", got)
+	}
+}
+
+// A different entity owns the only scan slot through both a 304 and a
+// publication. No caller retries or foreground reads drive the catch-up.
+func TestWarmQueuedFollowerAdvances(t *testing.T) {
+	for _, damage := range []bool{false, true} {
+		t.Run(fmt.Sprintf("damage=%v", damage), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const stable = "unchanged base row"
+				mem, dir := storetest.NewMem(), t.TempDir()
+				writer := testNode(t, mem, "writer", nil)
+				ref, _, err := writer.Create(bg, "queued", newReq(t, "create", 1), func(tx *Tx) ([]byte, error) {
+					if _, err := createKV(tx); err != nil {
+						return nil, err
+					}
+					if _, err := tx.Exec(bg, "CREATE TABLE stable(v TEXT)"); err != nil {
+						return nil, err
+					}
+					_, err := tx.Exec(bg, "INSERT INTO stable VALUES (?)", stable)
+					return nil, err
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				reader := warmNode(t, mem, "reader", dir, nil)
+				readAll(t, reader, ref)
+				if err := reader.Close(bg); err != nil {
+					t.Fatal(err)
+				}
+				if damage {
+					// The next delta never touches this table.
+					path := filepath.Join(reader.warmDir, filepath.Base(head.EntityDir(ref.Key))+".db")
+					raw, err := os.ReadFile(path)
+					if err != nil || bytes.Count(raw, []byte(stable)) != 1 {
+						t.Fatalf("warm fixture: %v", err)
+					}
+					raw[bytes.Index(raw, []byte(stable))] ^= 1
+					if err := os.WriteFile(path, raw, 0600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				n := warmNode(t, mem, "reader", dir, func(l *Limits) { l.Recoveries = 1 })
+				n.verifyWarm.Lock()
+				e, err := n.entity(ref.Key)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer n.drop(e)
+				if _, err := n.ReadStale(bg, ref, 1, time.Hour, func(*View) ([]byte, error) { return nil, nil }); err != nil {
+					t.Fatal(err)
+				}
+				synctest.Wait()
+				before := lastSeq(mem)
+				time.Sleep(6 * time.Second)
+				synctest.Wait()
+				if lastSeq(mem) != before {
+					t.Fatal("idle warm reader polled storage")
+				}
+				read := func() {
+					time.Sleep(time.Second)
+					if _, err := n.ReadStale(bg, ref, 1, 2*time.Second, func(*View) ([]byte, error) { return nil, nil }); err != nil {
+						t.Fatal(err)
+					}
+					time.Sleep(5 * time.Second)
+					synctest.Wait()
+				}
+				read()
+				j := mem.Journal()
+				if a := j[len(j)-1]; a.Seq != before+1 || a.Cond == "" || a.Outcome != store.NotModified {
+					t.Fatal("expected a conditional head check while queued")
+				}
+				if _, valid := e.validAge(); valid || !e.unverified || !e.refreshing.Load() {
+					t.Fatal("304 admitted the unverified image or ended the refresh")
+				}
+				writeN(t, writer, ref, 0, 1)
+				read()
+				if e.refreshing.Load() || e.h.Sequence != 2 || e.unverified || (!damage && n.Stats().CatchUps != 1) {
+					t.Fatal("did not publish a checked image before checksum admission")
+				}
+				var got string
+				_, err = n.ReadStale(bg, ref, 1, time.Hour, func(v *View) ([]byte, error) {
+					return nil, v.QueryRow(bg, "SELECT v FROM stable", nil, &got)
+				})
+				if err != nil || got != stable {
+					t.Fatalf("unchanged row = %q, %v", got, err)
+				}
+				n.verifyWarm.Unlock()
+				if len(n.verifyWarm) != 0 {
+					t.Fatal("verification slot leaked")
+				}
+			})
+		})
 	}
 }

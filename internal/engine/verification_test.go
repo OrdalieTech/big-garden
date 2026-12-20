@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"os"
+	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -22,20 +24,38 @@ func TestWarmChecksumPacing(t *testing.T) {
 		t.Fatal(err)
 	}
 	start := time.Now()
-	paced, err := scanImage(t.Context(), f, 7, 32)
+	paced, err := scanImage(t.Context(), f, 7, &ChecksumPace{Interval: time.Second / 32})
 	if err != nil || paced != plain || time.Since(start) < 2*(time.Second/32) {
 		t.Fatalf("paced %v, plain %v, elapsed %v, error %v", paced, plain, time.Since(start), err)
 	}
 	if _, err = f.WriteAt([]byte{1}, 2<<20); err != nil {
 		t.Fatal(err)
 	}
-	changed, err := scanImage(t.Context(), f, 7, 256)
+	changed, err := scanImage(t.Context(), f, 7, &ChecksumPace{Interval: time.Second / 256})
 	if err != nil || changed.Checksum == plain.Checksum {
 		t.Fatalf("late corruption missed: %v", err)
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
 	defer cancel()
-	if _, err = scanImage(ctx, f, 7, 1); !errors.Is(err, context.DeadlineExceeded) {
+	if _, err = scanImage(ctx, f, 7, &ChecksumPace{Interval: time.Second / 1}); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("pacing did not stop on shutdown: %v", err)
 	}
+}
+
+func TestSharedVerificationBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pace := &ChecksumPace{Interval: time.Second / 64}
+		a := checksumReader{ctx: t.Context(), src: strings.NewReader("ab"), pace: pace}
+		b := checksumReader{ctx: t.Context(), src: strings.NewReader("xy"), pace: pace}
+		var buf [1]byte
+		start := time.Now()
+		for i, r := range []*checksumReader{&a, &b, &a, &b} {
+			if _, err := r.Read(buf[:]); err != nil {
+				t.Fatal(err)
+			}
+			if d := time.Since(start); d != time.Duration(i)*pace.Interval {
+				t.Fatalf("shared scan read %d at %v", i, d)
+			}
+		}
+	})
 }

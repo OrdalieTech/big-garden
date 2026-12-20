@@ -349,3 +349,9 @@ Operating on multi-GiB SQLite entities (2–20 GiB) exposed five practical bottl
 
 D39 to D41 add ten callables (`ReadStale`, `Tx.Prepare` and `Stmt`'s three methods, `ReadKey`, `Write`, `Remove`, two `QueryRow`), four production files and about 1,950 lines, and make `golang.org/x/sys` a direct module (`SyncFileRange` and `Fadvise` in `internal/engine/cache_linux.go`, so a multi-GiB restore leaves the page cache alone). `qual footprint` measured 8,246 lines in 28 files, 41 callables, 17 types, 6 direct and 21 runtime modules at v0.5.0. The budgets become 8,300 lines, 28 files, 41 callables and 6 direct modules; the types (18), runtime modules (30) and binary size stay. Nothing was trimmed to fit: each addition serves a consumer that asked for it (multi-GiB entities, bounded-staleness reads, key-addressed calls), and the next one has to fit inside these numbers or say why here.
 
+
+## D43. Bound the head delay of actively read warm images
+
+After a restart, a long queue of full-file checks could hold an active follower on its initial head for minutes. Keep its place in the queue and conditionally recheck the head at most once per five seconds of continued demand and on admission. Idle images cause no periodic requests. A changed head enters normal recovery. Before applying a delta to an unverified base, check the unchanged pages too. Corruption falls back to full restore. A node configured for one recovery shares its existing 64 MiB/s large-image budget across both paths. This preserves stale-read semantics and the independent foreground recovery slot for ordinary queued checks.
+
+With the footprint scanner on the Linux root dependency tree, the baseline already exceeded D42 at 8,762 lines. This change adds 74 lines for cancellable admission, validation and shared pacing, with zero new production files, public symbols or dependencies. The qualification thresholds stay unchanged.

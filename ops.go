@@ -157,7 +157,7 @@ func (n *Node) owned(ctx context.Context, e *entity, ref Ref, t0 time.Time) erro
 	}
 	h, etag := e.h, e.etag
 	if e.db != nil && e.unverified {
-		if e.db.Verify(ctx, h, 0) == nil {
+		if e.db.Verify(ctx, h, nil) == nil {
 			e.unverified = false
 		} else {
 			e.discard()
@@ -627,6 +627,56 @@ func (n *Node) refreshAsync(e *entity, ref Ref, maxAge time.Duration) {
 	}()
 }
 
+// waitWarm keeps one place in the checksum queue while checking the
+// authoritative ETag for continued reads. Idle images do not generate polls.
+// Return the changed head to the caller, or finish normal admission.
+func (n *Node) waitWarm(ctx context.Context, e *entity, tag string) (held bool, obj store.Object, issued time.Time, err error) {
+	wait, cancel := context.WithCancel(ctx)
+	defer cancel()
+	ready := make(chan error, 1)
+	go func() { ready <- n.verifyWarm.lock(wait) }()
+	last := e.usedUnix.Load()
+	for {
+		select {
+		case err = <-ready:
+			if err != nil {
+				return
+			}
+			held = true
+		case <-time.After(5 * time.Second):
+		}
+		if now := e.usedUnix.Load(); last != now {
+			last = now
+			issued = time.Now()
+			// A grant can race storage admission. Bound that wait as well
+			// as the request so it cannot hold up the verification queue.
+			poll, stop := context.WithTimeout(ctx, n.cfg.Limits.StorageAttemptTimeout)
+			obj, err = n.st.Get(poll, head.HeadKey(e.key), tag, head.MaxHeadBytes)
+			stop()
+			if store.OutcomeOf(err) != store.NotModified {
+				break
+			}
+		}
+		if held {
+			return true, obj, issued, nil
+		}
+	}
+	cancel()
+	if held || <-ready == nil { // the grant may have raced the GET
+		n.verifyWarm.Unlock()
+	}
+	return false, obj, issued, err
+}
+
+// Pace large background scans on nodes configured for serial recovery.
+func (n *Node) verifyResident(ctx context.Context, db *engine.DB, h *head.Head) error {
+	var pace *engine.ChecksumPace
+	if n.cfg.Limits.Recoveries == 1 && int64(h.PageCount)*head.PageSize > 32<<20 {
+		pace = &n.verifyPace
+	}
+	return db.Verify(ctx, h, pace)
+}
+
 // syncFollower revalidates e's head and catches its local file up to cur
 // while keeping e.rw unlocked during all S3 downloads and cold restores so
 // concurrent ReadStale callers never wait on S3. Caller holds e.mu.
@@ -636,9 +686,10 @@ func (n *Node) syncFollower(ctx context.Context, e *entity, ref Ref) error {
 	e.rw.RUnlock()
 	issued := time.Now()
 	obj, err := n.st.Get(ctx, head.HeadKey(e.key), oldTag, head.MaxHeadBytes)
+checkHead:
 	switch store.OutcomeOf(err) {
 	case store.NotModified:
-		if oldDB != nil && oldH != nil && oldH.Incarnation == ref.Incarnation && !oldH.Deleted && oldDB.Published() == imageOf(oldH) {
+		if !e.unverified && oldDB != nil && oldH != nil && oldH.Incarnation == ref.Incarnation && !oldH.Deleted && oldDB.Published() == imageOf(oldH) {
 			e.behindSince.Store(0)
 			e.setValid(issued)
 			return nil
@@ -679,24 +730,27 @@ func (n *Node) syncFollower(ctx context.Context, e *entity, ref Ref) error {
 			// queued, leave the entity available to strong reads and writes.
 			if !n.verifyWarm.TryLock() {
 				e.mu.Unlock()
-				err := n.verifyWarm.lock(ctx)
+				held, next, at, pollErr := n.waitWarm(ctx, e, obj.ETag)
 				e.mu.Lock()
-				if err != nil {
-					return storeError(err)
-				}
 				// Foreground work may have replaced or verified the image.
-				if e.db != oldDB || e.h != oldH || !e.unverified || e.unresolved != nil {
-					n.verifyWarm.Unlock()
+				if e.db != oldDB || e.h != oldH || !e.unverified || e.unresolved != nil || ctx.Err() != nil {
+					if held {
+						n.verifyWarm.Unlock()
+					}
+					if ctx.Err() != nil {
+						return storeError(ctx.Err())
+					}
 					return nil
 				}
+				if !held {
+					obj, issued, err = next, at, pollErr
+					goto checkHead
+				}
+				if !at.IsZero() {
+					issued = at
+				}
 			}
-			// A single stream can still fill a block device. Pace large
-			// background scans on nodes configured for serial recovery.
-			rate := 0
-			if n.cfg.Limits.Recoveries == 1 && int64(cur.PageCount)*head.PageSize > 32<<20 {
-				rate = 64 // MiB/s
-			}
-			verifyErr := oldDB.Verify(ctx, cur, rate)
+			verifyErr := n.verifyResident(ctx, oldDB, cur)
 			n.verifyWarm.Unlock()
 			if ctx.Err() != nil {
 				return storeError(ctx.Err())
@@ -736,6 +790,18 @@ func (n *Node) syncFollower(ctx context.Context, e *entity, ref Ref) error {
 			case <-ctx.Done():
 				return newError(CodeCapacity, "Recoveries activations in progress", ctx.Err())
 			}
+			// A delta checks only changed pages. When a warm image falls
+			// behind before checksum admission, verify its base under this
+			// recovery slot or recover the complete authoritative image.
+			if e.unverified {
+				if err := n.verifyResident(ctx, oldDB, oldH); err != nil {
+					<-n.recoveries
+					if ctx.Err() != nil {
+						return storeError(ctx.Err())
+					}
+					goto restore
+				}
+			}
 			objs, done, oerr := n.objects(ctx, refs[i:], cur, &n.counters.activationBytes)
 			if oerr == nil {
 				oerr = engine.CheckObjects(refs[i:], objs)
@@ -764,6 +830,7 @@ func (n *Node) syncFollower(ctx context.Context, e *entity, ref Ref) error {
 						}
 						e.db, e.h, e.etag = newDB, cur, obj.ETag
 						e.behindSince.Store(0)
+						e.unverified = false
 						e.setValid(issued)
 						e.bytes.Store(newDB.Bytes())
 						n.counters.activations.Add(1)
@@ -804,6 +871,7 @@ func (n *Node) syncFollower(ctx context.Context, e *entity, ref Ref) error {
 						}
 						e.h, e.etag = cur, obj.ETag
 						e.behindSince.Store(0)
+						e.unverified = false
 						e.setValid(issued)
 						e.bytes.Store(oldDB.Bytes())
 						n.counters.activations.Add(1)
@@ -827,6 +895,7 @@ func (n *Node) syncFollower(ctx context.Context, e *entity, ref Ref) error {
 			}
 		}
 	}
+restore:
 	// Case C: cold or warm restore into a fresh file outside e.rw, then swap.
 	// restoreNew acquires n.recoveries and discards oldDB only if needed to fit CacheBytes.
 	db, gotH, gotTag, gotIssued, pages, err := n.restoreNew(ctx, e, cur, obj.ETag, oldDB == nil, true)
