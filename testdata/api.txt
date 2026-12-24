@@ -31,6 +31,7 @@ func (*Node) Owner() Owner
 func (*Node) PutBlob(context.Context, Ref, io.Reader) (Blob, error)
 func (*Node) Read(context.Context, Ref, uint32, func(*View) ([]byte, error)) (Result, error)
 func (*Node) ReadKey(context.Context, string, uint32, time.Duration, func(*View) error) (Result, error)
+func (*Node) ReadSet(context.Context, map[string]Member, time.Duration, func(*View) ([]byte, error)) (Result, error)
 func (*Node) ReadStale(context.Context, Ref, uint32, time.Duration, func(*View) ([]byte, error)) (Result, error)
 func (*Node) Release(context.Context, Ref) error
 func (*Node) Remove(context.Context, string) error
@@ -68,6 +69,7 @@ type Config struct {
 	Prefix		string
 	NodeID		string
 	CacheDir	string
+	GCSXML		bool
 	Limits		Limits
 	Logger		*slog.Logger
 
@@ -90,6 +92,10 @@ type Limits struct {
 	PendingPerEntity, Recoveries, BatchMax		int
 	StorageAttemptTimeout, CommitTimeout		time.Duration
 	IdleTimeout, ReceiptRetention			time.Duration
+}
+type Member struct {
+	Ref	Ref
+	Schema	uint32
 }
 type MutationID [24]byte
 type Node struct {
@@ -149,4 +155,5 @@ type Version struct {
 	Incarnation	[16]byte
 	Sequence	uint64
 }
-type View struct{}
+type View struct {
+}

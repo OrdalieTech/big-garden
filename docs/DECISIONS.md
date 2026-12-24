@@ -355,3 +355,27 @@ D39 to D41 add ten callables (`ReadStale`, `Tx.Prepare` and `Stmt`'s three metho
 After a restart, a long queue of full-file checks could hold an active follower on its initial head for minutes. Keep its place in the queue and conditionally recheck the head at most once per five seconds of continued demand and on admission. Idle images cause no periodic requests. A changed head enters normal recovery. Before applying a delta to an unverified base, check the unchanged pages too. Corruption falls back to full restore. A node configured for one recovery shares its existing 64 MiB/s large-image budget across both paths. This preserves stale-read semantics and the independent foreground recovery slot for ordinary queued checks.
 
 With the footprint scanner on the Linux root dependency tree, the baseline already exceeded D42 at 8,762 lines. This change adds 74 lines for cancellable admission, validation and shared pacing, with zero new production files, public symbols or dependencies. The qualification thresholds stay unchanged.
+
+The sealed-lane flake of `TestHeadDropsItsCandidate` had two causes, neither a retained publication. Opening a sealed object allocated a whole 1 MiB segment buffer whatever its size, 8 MiB per compaction of eight small deltas; it now allocates what the first segment needs (`TestSealedOpenAllocatesItsSize`). The test also measured while the last update's compaction was still running, and now waits for it; its 4 MiB bound is unchanged.
+
+## D44. Google Cloud Storage's XML API dialect
+
+`Config.GCSXML` (off by default) adapts the S3 adapter to stores that speak the Google Cloud Storage XML API. It changes three things and no protocol step:
+
+- **Conditions.** A PUT is conditional on `x-goog-if-generation-match` (`0` to create). The opaque token of a head becomes `<generation> <etag>`: a CAS sends the first part, a conditional GET the second. A reply without a valid generation (a decimal number, not 0) yields no token (`Unknown` for a CAS), and a CAS under a token without one is refused before it is sent. Equal bytes share an ETag, but a head carries a fresh nonce, so a 304 still names one publication.
+- **Checksums.** No `x-amz-checksum-*` header or trailer is sent or requested. Every PUT and part carries `Content-MD5` instead, so the server refuses bytes altered on the way. `PutFile` first reads the whole file once, computing those MD5s and refusing to send anything if its SHA-256 is not the expected one; the upload is a second read, as in S3 mode. Heads carry no digest of their own, so a whole GET checks the CRC32C of `x-goog-hash` when present.
+- **Signature.** `Accept-Encoding`, which the server rewrites in transit, is sent but not signed.
+
+Evidence: `TestGCSXML*` and `TestPutFileGCSXML*` against a strict in-process front-end, `TestConfigGCSXML` through `Open`. **Not yet run against a real endpoint**: `Open`'s probe checks the conditional writes there, but multipart uploads, copies and requests mixing `x-amz-*` and `x-goog-*` headers need a qualification run first.
+
+## D45. Read-only queries across entities (`Node.ReadSet`)
+
+`ReadSet` runs one callback on a private `:memory:` connection to which the local images of 1 to 10 entities (SQLite's attach limit) are attached read-only, each under the caller's alias. Writes stay per entity.
+
+- **Consistency.** Each member is served as by `ReadStale` (D40) and none changes during the callback, but they are not a snapshot across entities. `Stale` is the oldest member's, `Version` stays zero. A warm image not yet checked against its head has an unknown age, which `ReadStale` and `ReadSet` both report as the maximum `Duration` (it was 0, which passed for fresh); `Syncing` stays false until the image is known to be behind. `maxAge` must be positive: a strong form would hold locks across storage requests or promise more than it gives.
+- **Locks.** A first pass brings members in one at a time (attaching a warm file takes the entity mutex). A second read-locks them all in key order and checks each again; no writer holds one entity's lock while waiting for another's. A missing member starts its activation and answers `unavailable`. More distinct entities than `ResidentEntities` could never be local together, so that is `capacity` before anything is pinned.
+- **Isolation.** The read policy of a main database applies to every alias: reserved tables, ATTACH, DETACH, transactions and writes are denied, besides `mode=ro`, `query_only` and an attach limit of 0 once the members are in. `View.File` is refused, since a name may be in several members; `alias._state_blobs` is readable. SQLite cannot load a schema under an alias if a view or trigger in it names `main`, so such a member is `unsupported`; the message names the alias. The connection closes before the locks are released. SQLite keeps one idle descriptor per file while the entity's own connection holds POSIX locks on it, and reuses it.
+
+Evidence: `readset_test.go`, also sealed and under `-race`. `TestReadSetLockOrder` deadlocks if the locks are taken in another order.
+
+**Budget.** `ReadSet` is the 42nd callable (budget raised from 41) and `Member` the 18th type of 18. No production file is added. The line gate already failed before D44 (9,046 lines for 8,300) and stays there: D44 and D45 add 259.

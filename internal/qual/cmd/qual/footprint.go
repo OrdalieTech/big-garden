@@ -28,7 +28,7 @@ func footprint(args []string) error {
 	maxDirect := fs.Int("max-direct-modules", 6, "")   // 5, plus golang.org/x/sys (DECISIONS D42)
 	maxRuntime := fs.Int("max-runtime-modules", 30, "")
 	maxTypes := fs.Int("max-exported-types", 18, "")
-	maxCallables := fs.Int("max-exported-callables", 41, "") // 30, plus Tx.File (D33), D39-D41 (DECISIONS D42)
+	maxCallables := fs.Int("max-exported-callables", 42, "") // 30, plus Tx.File (D33), D39-D41 (DECISIONS D42), ReadSet (D45)
 	maxBinary := fs.Int64("max-binary-mib", 35, "stripped consumer binary target")
 	out := fs.String("out", "artifacts/footprint", "")
 	if err := fs.Parse(args); err != nil {

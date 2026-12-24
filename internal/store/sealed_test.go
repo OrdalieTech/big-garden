@@ -8,6 +8,7 @@ import (
 	"io"
 	"math"
 	mrand "math/rand/v2"
+	"runtime"
 	"strconv"
 	"testing"
 
@@ -217,5 +218,28 @@ func TestSealedZeroByteAndEdgeAuth(t *testing.T) {
 				t.Fatalf("%s: Open(50, MaxInt64) = %d bytes, %v", tc.name, len(got), err)
 			}
 		}
+	}
+}
+
+// TestSealedOpenAllocatesItsSize: opening a small object must not allocate a
+// whole 1 MiB segment. A compaction opens eight deltas of a few KiB, and those
+// buffers were 8 MiB of garbage per step (TestHeadDropsItsCandidate, sealed).
+func TestSealedOpenAllocatesItsSize(t *testing.T) {
+	_, s, _ := sealedPair(t)
+	key := "entities/x/objects/small"
+	if err := s.PutImmutable(context.Background(), key, make([]byte, 4<<10)); err != nil {
+		t.Fatal(err)
+	}
+	const reads = 50
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	for range reads {
+		if b, err := readRange(t, s, key, 0, 4<<10); err != nil || len(b) != 4<<10 {
+			t.Fatalf("%d bytes, %v", len(b), err)
+		}
+	}
+	runtime.ReadMemStats(&after)
+	if per := (after.TotalAlloc - before.TotalAlloc) / reads; per > 128<<10 {
+		t.Fatalf("reading 4 KiB allocates %d bytes", per)
 	}
 }

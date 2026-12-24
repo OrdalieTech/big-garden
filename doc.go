@@ -21,7 +21,10 @@
 // Read is linearizable (one head check per call or shared group); ReadStale
 // serves concurrent reads directly from a node's resident image without
 // waiting on S3 while the image is within maxAge, revalidating asynchronously
-// and catching up in place from LTX deltas when the head advances.
+// and catching up in place from LTX deltas when the head advances. ReadSet
+// joins up to ten such images in one read-only query. Either may serve an
+// image kept from an earlier session before its first head check: its age is
+// unknown then, and Result.Stale is the maximum Duration, never 0.
 //
 // # Extensions
 //

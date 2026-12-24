@@ -2090,7 +2090,8 @@ func TestSchemaMismatchReportsStored(t *testing.T) {
 // came from, whose base is the previous head: that chained every publication
 // since activation, inline tails included (soak of 2026-11-08: 1.1 GB of Go
 // heap for 50 resident entities). Over 1,900 updates of 8 KiB the heap may
-// grow by what the in-memory store journals, plus 4 MiB.
+// grow by what the in-memory store journals, plus 4 MiB. Both measures wait
+// for maintenance: a compaction's working buffers are not retained memory.
 func TestHeadDropsItsCandidate(t *testing.T) {
 	mem := storetest.NewMem()
 	journaled := func() (b int64) {
@@ -2109,6 +2110,7 @@ func TestHeadDropsItsCandidate(t *testing.T) {
 	var j0 int64
 	for i := range 2000 {
 		if i == 100 {
+			n.wg.Wait()
 			runtime.GC()
 			runtime.ReadMemStats(&before)
 			j0 = journaled()
@@ -2118,6 +2120,7 @@ func TestHeadDropsItsCandidate(t *testing.T) {
 		}
 	}
 	var after runtime.MemStats
+	n.wg.Wait()
 	runtime.GC()
 	runtime.ReadMemStats(&after)
 	if grew := int64(after.HeapAlloc) - int64(before.HeapAlloc) - (journaled() - j0); grew > 4<<20 {
@@ -2128,6 +2131,32 @@ func TestHeadDropsItsCandidate(t *testing.T) {
 type roundTripper func(*http.Request) (*http.Response, error)
 
 func (f roundTripper) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// TestConfigGCSXML (D44): Config.GCSXML reaches the store: the first write of
+// Open is conditional on a generation and carries no S3 checksum.
+func TestConfigGCSXML(t *testing.T) {
+	var put http.Header
+	rt := roundTripper(func(r *http.Request) (*http.Response, error) {
+		status, body := 404, "<Error><Code>NoSuchKey</Code></Error>"
+		switch {
+		case r.URL.Query().Has("list-type"):
+			status, body = 200, "<ListBucketResult></ListBucketResult>"
+		case r.Method == http.MethodPut:
+			put, status, body = r.Header.Clone(), 403, "<Error><Code>AccessDenied</Code></Error>"
+		}
+		return &http.Response{StatusCode: status, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+	})
+	ep := storetest.Endpoint{URL: "http://127.0.0.1:1", Region: "auto", AccessKey: "a", SecretKey: "s"}
+	cfg := Config{S3: ep.Client(&http.Client{Transport: rt}), Bucket: "b", Prefix: "p", NodeID: "a", CacheDir: t.TempDir(), GCSXML: true}
+	if _, err := Open(bg, cfg); err == nil {
+		t.Fatal("Open succeeded on a store that refuses writes")
+	}
+	if put.Get("x-goog-if-generation-match") != "0" || put.Get("If-None-Match") != "" || put.Get("x-amz-checksum-crc32") != "" {
+		t.Fatalf("first PUT headers %v", put)
+	}
+	_, err := Open(bg, Config{LocalDir: t.TempDir(), Prefix: "p", NodeID: "a", CacheDir: t.TempDir(), GCSXML: true})
+	wantCode(t, err, CodeInvalidArgument)
+}
 
 // TestClockGuard (D22): with the store's Date 10 min behind the node,
 // mutations are refused as unavailable while reads still work; once the

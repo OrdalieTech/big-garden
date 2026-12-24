@@ -194,8 +194,9 @@ func (s *sealed) PutFile(ctx context.Context, key string, body io.ReaderAt, size
 	n := SealedSize(size)
 	var outSum [32]byte
 	// S3 multipart (> PartBytes) hashes each part individually and ignores the
-	// whole-object digest, so skip a redundant full encryption pass there.
-	if _, isS3 := s.Store.(*S3); !isS3 || n <= PartBytes {
+	// whole-object digest, so skip a redundant full encryption pass there. With
+	// GCSXML it checks that digest itself.
+	if s3, isS3 := s.Store.(*S3); !isS3 || s3.GCSXML || n <= PartBytes {
 		h := sha256.New() // the stored bytes' SHA-256, which the store may check
 		if _, err := io.Copy(h, io.NewSectionReader(z, 0, n)); err != nil {
 			return &Error{Outcome: Failed, Op: "put", Key: key, Err: err}
@@ -368,7 +369,7 @@ func (s *sealed) open(hdr []byte, off, n int64, body io.Reader, closer io.Closer
 			return
 		}
 		skip, left := off-seg*Segment, min(n, size-off)
-		buf := make([]byte, Segment+16)
+		buf := make([]byte, min(Segment, size-seg*Segment)+16) // the first segment read is the largest
 		for i := seg; left > 0; i++ {
 			c := buf[:min(Segment, size-i*Segment)+16]
 			if _, err := io.ReadFull(src, c); err != nil {

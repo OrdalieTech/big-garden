@@ -74,7 +74,9 @@ func Open(ctx context.Context, cfg Config) (*Node, error) {
 			return nil, newError(CodeUnavailable, "local store", err)
 		}
 	} else {
-		st = store.NewS3(cfg.S3, cfg.Bucket, cfg.Prefix, cfg.Limits.StorageAttemptTimeout)
+		s := store.NewS3(cfg.S3, cfg.Bucket, cfg.Prefix, cfg.Limits.StorageAttemptTimeout)
+		s.GCSXML = cfg.GCSXML
+		st = s
 	}
 	return open(ctx, cfg, st)
 }
@@ -932,6 +934,8 @@ func engineError(err error) *Error {
 		return newError(CodeCapacity, "entity size limit reached", err)
 	case errors.Is(err, engine.ErrStaleBlob):
 		return newError(CodeInvalidArgument, err.Error(), nil)
+	case errors.Is(err, engine.ErrUnattachable):
+		return newError(CodeUnsupported, err.Error(), nil)
 	case errors.Is(err, engine.ErrReserved):
 		return newError(CodeInvalidArgument, "reserved table name", err)
 	}

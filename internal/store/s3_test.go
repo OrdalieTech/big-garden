@@ -8,11 +8,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/s3"
@@ -421,4 +423,53 @@ func TestS3Files(t *testing.T) {
 	_, err := s.Open(c, "absent", 0, 1)
 	want(t, err, store.NotFound)
 	want(t, s.Copy(c, "absent", "x"), store.NotFound)
+}
+
+type roundTripper func(*http.Request) (*http.Response, error)
+
+func (f roundTripper) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// TestPutFileCancel: canceling while four parts are in flight and the fifth
+// waits for a slot returns and aborts the upload. The dispatcher once took a
+// running worker's slot there and waited for it forever; synctest reports that
+// as a deadlock.
+func TestPutFileCancel(t *testing.T) {
+	for _, gcs := range []bool{false, true} {
+		t.Run(fmt.Sprintf("gcsxml=%v", gcs), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var sent, aborted atomic.Int32
+				rt := roundTripper(func(r *http.Request) (*http.Response, error) {
+					status, body := 200, "<InitiateMultipartUploadResult><UploadId>u</UploadId></InitiateMultipartUploadResult>"
+					switch r.Method {
+					case http.MethodPut:
+						sent.Add(1)
+						<-r.Context().Done()
+						return nil, r.Context().Err()
+					case http.MethodDelete:
+						aborted.Add(1)
+						status, body = 204, ""
+					}
+					return &http.Response{StatusCode: status, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+				})
+				ep := storetest.Endpoint{URL: "http://127.0.0.1:1", Region: "auto", AccessKey: "a", SecretKey: "s"}
+				s := store.NewS3(ep.Client(&http.Client{Transport: rt}), "b", "ns", attempt)
+				s.GCSXML = gcs
+				c, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				body := make([]byte, 5*store.PartBytes+1)
+				done := make(chan error, 1)
+				go func() { done <- s.PutFile(c, "f", bytes.NewReader(body), int64(len(body)), sha256.Sum256(body)) }()
+				synctest.Wait() // four parts block in the transport, the dispatcher on the fifth
+				if n := sent.Load(); n != 4 {
+					t.Fatalf("%d parts in flight, want 4", n)
+				}
+				cancel()
+				err := <-done
+				want(t, err, store.Unknown)
+				if !errors.Is(err, context.Canceled) || sent.Load() != 4 || aborted.Load() != 1 {
+					t.Fatalf("%v, %d parts sent, %d aborts", err, sent.Load(), aborted.Load())
+				}
+			})
+		})
+	}
 }

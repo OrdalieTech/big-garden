@@ -1,3 +1,18 @@
+# Milestone v0.6.0 (2026-12-24)
+
+v0.5.0 plus D43–D45, multipart cancellation hardening, and the sealed heap-flake fix:
+
+- **Warm-image head-delay bounding (D43).** Active followers recheck heads periodically while queued for warm verification without starving foreground work, and check unchanged pages before delta catch-up.
+- **GCS XML API dialect (D44).** `Config.GCSXML` (off by default) supports S3-compatible providers using the Google Cloud Storage XML API: `x-goog-if-generation-match` with validated `<generation> <etag>` tokens, `Content-MD5` on single-object and multipart part uploads with full-object SHA-256 verification before publish, `x-goog-hash` CRC32C check on GET, no `x-amz-checksum-*` headers, and unsigned `Accept-Encoding`. Verified against a strict in-process front-end (`TestGCSXML*`, `TestConfigGCSXML`); real GCS XML endpoint qualification remains open.
+- **Federated read-only cross-entity queries (D45).** `Node.ReadSet(ctx, members, maxAge, fn)` attaches 1 to 10 local entity images read-only under caller aliases on a private `:memory:` SQLite connection with two-pass canonical key locking (deadlock-free), full read-mode authorizer enforcement across all aliases, `SQLITE_LIMIT_ATTACHED = 0` post-attach, `CodeCapacity` when unique keys exceed `ResidentEntities`, `CodeUnsupported` on `main.*` views/triggers, and honest `Stale == math.MaxInt64` for unproven warm images.
+- **Reliability fixes.** Sized sealed-object read buffers to the object instead of allocating 1 MiB per small delta (`TestSealedOpenAllocatesItsSize`), eliminating the `TestHeadDropsItsCandidate` sealed-lane flake (15/15 PASS); fixed a pre-existing multipart cancellation deadlock in `store.S3.PutFile` (`TestPutFileCancel` under `synctest`).
+
+API: 18 exported types (`Member` added) and 42 callables (`ReadSet` added, budget raised from 41). `regexp` removed from production closure.
+
+Evidence at the tagged commit (Go 1.26.0):
+- **Local RustFS S3 (`GARDEN_TEST_S3=1`):** `go vet ./...`, root + `internal/store` (`TestS3Files` multipart) + `internal/storetest` + `kit` + `examples/...` PASS; `GARDEN_TEST_SEALED=1` PASS (70.6 s); `GARDEN_TEST_BATCH=1` PASS (66.1 s); `-race` over real S3 (`ReadSet`, `ReadStale`, `TestHeadDropsItsCandidate`, `TestConfigGCSXML`, `TestS3Files`, `TestPutFile`) PASS; `qual doctor --local` 20/20 PASS; `qual faults -repetitions 5` 37/37 lanes PASS; `qual stress -local -hot 1,8,32 -batch 16 -ops 150`: 283.3 / 1,327.4 / 2,004.2 ops/s (0 err, 0 unknown).
+- **Remote S3 (`fr-par`):** `qual doctor --remote` 20/20 PASS (1000/1000 create-race and cas-race, 0 unknown); `qual stress --remote -hot 1,8,32 -batch 16 -ops 60`: 21.1 / 116.5 / 167.6 ops/s (0 err, 0 unknown); 5-entity sealed `ReadSet` (3,508 concurrent cross-shard queries alongside 20 live owner updates) + 10 MiB sealed multipart blob verified SHA-256 on follower; 0 objects remaining after cleanup.
+
 # Milestone v0.5.0 (2026-11-24)
 
 v0.4.0 plus what multi-GiB entities and read-heavy consumers need, each recorded as a decision:

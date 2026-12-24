@@ -71,8 +71,8 @@ type Result struct {
 	Value    []byte // copied, bounded; never an open cursor or streaming body
 	Version  Version
 	Replayed bool
-	Stale    time.Duration // age since last storage head proof, or lag while behind head (set by ReadStale)
-	Syncing  bool          // true while the local copy is behind the head and catching up in the background
+	Stale    time.Duration // age since last storage head proof, or lag while behind head (set by ReadStale, ReadSet); math.MaxInt64: not proven yet
+	Syncing  bool          // true while the local copy is known to be behind the head and catching up in the background
 }
 
 // Config configures a Node. The caller owns S3 and Logger.
@@ -84,6 +84,7 @@ type Config struct {
 	Prefix   string
 	NodeID   string
 	CacheDir string
+	GCSXML   bool // the endpoint is the Google Cloud Storage XML API or speaks its dialect (DECISIONS D44)
 	Limits   Limits
 	Logger   *slog.Logger // nil: no logs; else outcome_unknown and corrupt outcomes, rate-limited
 
@@ -121,7 +122,16 @@ type Tx struct {
 
 // View is the scoped read-only SQL handle of a Read callback. It is invalid
 // after the callback returns.
-type View struct{ v *engine.View }
+type View struct {
+	v   *engine.View
+	set bool // of a ReadSet: several entities
+}
+
+// Member is one entity of a ReadSet and the schema expected of it.
+type Member struct {
+	Ref    Ref
+	Schema uint32
+}
 
 // NewMutationID returns a fresh MutationID stamped with t.
 func NewMutationID(t time.Time) (MutationID, error) {

@@ -177,7 +177,8 @@ type Store interface {
 
 	// PutFile creates key from the size bytes of body, in one PUT up to
 	// PartBytes and in parallel parts above, each carrying its SHA-256 for
-	// the server to check (sum, the whole body's, for a single PUT). It is
+	// the server to check (sum, the whole body's, for a single PUT; with
+	// S3.GCSXML sum is checked before sending and each PUT carries its MD5). It is
 	// bounded by ctx alone; a failed multipart upload is aborted. A key is
 	// written once: callers never reuse one.
 	// Outcomes: OK, Unknown, Failed.

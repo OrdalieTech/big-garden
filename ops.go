@@ -7,11 +7,14 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/OrdalieTech/big-garden/internal/engine"
@@ -404,7 +407,7 @@ func (n *Node) Read(ctx context.Context, ref Ref, schema uint32, fn func(*View) 
 			Message: "stored schema differs"}
 	}
 	var cb *cbError
-	v, err := e.db.Read(scoped(math.MaxInt, func(v *engine.View) ([]byte, error) { return fn(&View{v}) }, &cb)) // stores nothing: unbounded (D22)
+	v, err := e.db.Read(scoped(math.MaxInt, func(v *engine.View) ([]byte, error) { return fn(&View{v: v}) }, &cb)) // stores nothing: unbounded (D22)
 	if err != nil {
 		return Result{}, callbackError(err, cb)
 	}
@@ -418,8 +421,10 @@ func (n *Node) Read(ctx context.Context, ref Ref, schema uint32, fn func(*View) 
 // of any request deadline) and downloads only new deltas or a replacement
 // snapshot one recovery at a time while reads keep serving the already-local
 // revision. If the entity is not local yet, ReadStale starts background
-// activation and returns CodeUnavailable immediately. A maxAge <= 0 runs a
-// strong Read.
+// activation and returns CodeUnavailable immediately. An image kept from an
+// earlier session is served before its first head check: its age is unknown and
+// Result.Stale is the maximum Duration until that check succeeds. A maxAge <= 0
+// runs a strong Read.
 func (n *Node) ReadStale(ctx context.Context, ref Ref, schema uint32, maxAge time.Duration, fn func(*View) ([]byte, error)) (res Result, err error) {
 	if ctx == nil || fn == nil {
 		return Result{}, invalid("nil context or callback")
@@ -436,60 +441,177 @@ func (n *Node) ReadStale(ctx context.Context, ref Ref, schema uint32, maxAge tim
 		return Result{}, err
 	}
 	defer n.drop(e)
-	if err := e.rw.rlock(ctx); err != nil {
-		return Result{}, newError(CodeUnavailable, "context ended waiting for read lock", err)
+	if err := n.rlockReady(ctx, e, ref, maxAge, true); err != nil {
+		return Result{}, err
 	}
-	if !e.roReady(ref) {
+	defer e.rw.RUnlock()
+	out, err := n.serveStale(e, ref, schema, maxAge)
+	if err != nil {
+		return Result{}, err
+	}
+	var cb *cbError
+	out.Value, err = e.db.ReadConcurrent(ctx, scoped(math.MaxInt, func(v *engine.View) ([]byte, error) { return fn(&View{v: v}) }, &cb))
+	if err != nil {
+		return Result{}, callbackError(err, cb)
+	}
+	return out, nil
+}
+
+// validAlias reports whether s is an ASCII identifier of at most 64 bytes.
+func validAlias(s string) bool {
+	for i := range len(s) {
+		if c := s[i] | 0x20; (c < 'a' || c > 'z') && s[i] != '_' && (i == 0 || s[i] < '0' || s[i] > '9') {
+			return false
+		}
+	}
+	return s != "" && len(s) <= 64
+}
+
+// readSetMembers validates members and returns their distinct entities.
+func (n *Node) readSetMembers(members map[string]Member) (map[string]Ref, error) {
+	refs, names := map[string]Ref{}, map[string]bool{"main": true, "temp": true}
+	for alias, m := range members {
+		name := strings.ToLower(alias) // SQLite compares them so
+		if !validAlias(alias) || names[name] {
+			return nil, invalid("a ReadSet alias must be a unique identifier of at most 64 bytes, not main or temp")
+		}
+		if err := head.ValidKey(m.Ref.Key); err != nil {
+			return nil, invalid(err.Error())
+		}
+		if ref, ok := refs[m.Ref.Key]; ok && ref != m.Ref {
+			return nil, invalid("ReadSet names two incarnations of one key")
+		}
+		names[name], refs[m.Ref.Key] = true, m.Ref
+	}
+	if limit := n.cfg.Limits.ResidentEntities; len(refs) > limit {
+		return nil, newError(CodeCapacity, fmt.Sprintf("ReadSet of %d entities exceeds ResidentEntities (%d)", len(refs), limit), nil)
+	}
+	return refs, nil
+}
+
+// ReadSet runs fn on one read-only connection to the local images of up to ten
+// entities, each attached under its alias in members, so one query can join
+// them: SELECT ... FROM a.t JOIN b.t. Each member is served as by ReadStale,
+// with its own staleness; they are not one snapshot across entities, though
+// none changes while fn runs. If a member is not local yet, ReadSet starts
+// activating every missing one and returns CodeUnavailable; more entities than
+// Limits.ResidentEntities could never be local together: CodeCapacity. A member
+// with a view or trigger that names main (FROM main.t) cannot be attached:
+// CodeUnsupported. maxAge must be
+// positive: for a strong read, Read each entity. Result.Stale is the oldest
+// member's (the maximum Duration while one is unproven), Syncing is true if any member's is, and Version stays zero.
+func (n *Node) ReadSet(ctx context.Context, members map[string]Member, maxAge time.Duration, fn func(*View) ([]byte, error)) (_ Result, err error) {
+	if ctx == nil || fn == nil {
+		return Result{}, invalid("nil context or callback")
+	}
+	if maxAge <= 0 || len(members) == 0 || len(members) > engine.MaxAttached {
+		return Result{}, invalid(fmt.Sprintf("ReadSet needs a positive maxAge and 1..%d members", engine.MaxAttached))
+	}
+	refs, err := n.readSetMembers(members)
+	if err != nil {
+		return Result{}, err
+	}
+	var key string // the member at hand, then none
+	var at Version // set on success only: a panic counts nothing
+	defer func() { n.observe(key, true, Result{Version: at}, err) }()
+	keys, es := slices.Sorted(maps.Keys(refs)), map[string]*entity{}
+	for _, key = range keys {
+		e, err := n.entity(key)
+		if err != nil {
+			return Result{}, err
+		}
+		defer n.drop(e) // held from here on: the cache policy parks no member
+		es[key] = e
+	}
+	// Bring every member in, one lock at a time: attaching a warm file takes e.mu.
+	var missing error
+	for _, key = range keys {
+		err := n.rlockReady(ctx, es[key], refs[key], maxAge, true)
+		if err == nil {
+			es[key].rw.RUnlock()
+		} else if _, ok := hasCode(err, CodeUnavailable); !ok {
+			return Result{}, err
+		} else {
+			missing = err
+		}
+	}
+	if missing != nil {
+		return Result{}, missing
+	}
+	// Then hold them all. Every ReadSet locks in key order and no writer holds
+	// one entity's rw while waiting for another's, so none can deadlock.
+	for _, key = range keys {
+		if err := n.rlockReady(ctx, es[key], refs[key], maxAge, false); err != nil {
+			return Result{}, err
+		}
+		defer es[key].rw.RUnlock()
+	}
+	var out Result
+	files := map[string]string{}
+	for alias, m := range members {
+		key = m.Ref.Key
+		r, err := n.serveStale(es[key], m.Ref, m.Schema, maxAge)
+		if err != nil {
+			return Result{}, err
+		}
+		files[strings.ToLower(alias)], out.Stale, out.Syncing, out.Version = es[key].db.Path(), max(out.Stale, r.Stale), out.Syncing || r.Syncing, r.Version
+	}
+	key = ""
+	var cb *cbError
+	out.Value, err = n.drv.ReadAttached(ctx, files, scoped(math.MaxInt, func(v *engine.View) ([]byte, error) { return fn(&View{v: v, set: true}) }, &cb))
+	if err != nil {
+		return Result{}, callbackError(err, cb)
+	}
+	at, out.Version = out.Version, Version{}
+	return out, nil
+}
+
+// rlockReady returns nil with e.rw read-locked and e serving ref's local
+// image. Else it returns unlocked with an error, after starting a background
+// refresh. warm lets it attach e's warm file, which takes e.mu: never while
+// holding another entity's rw.
+func (n *Node) rlockReady(ctx context.Context, e *entity, ref Ref, maxAge time.Duration, warm bool) error {
+	for ; ; warm = false {
+		if err := e.rw.rlock(ctx); err != nil {
+			return newError(CodeUnavailable, "context ended waiting for read lock", err)
+		}
+		if e.roReady(ref) {
+			return nil
+		}
+		var other *Route
 		if !e.mutating && e.unresolved == nil && e.db != nil && e.h != nil && !e.h.Deleted && e.h.Incarnation != ref.Incarnation {
-			rt := routeOf(e.h)
-			e.rw.RUnlock()
-			return Result{}, &Error{Code: CodeIncarnationMismatch, Route: rt, Message: "the key has another incarnation"}
+			other = routeOf(e.h)
 		}
 		e.rw.RUnlock()
-		if !n.hasWarmHead(ref.Key, ref.Incarnation) || !n.attachWarm(ctx, e, ref) {
-			n.refreshAsync(e, ref, maxAge)
-			return Result{}, newError(CodeUnavailable, "entity activation in progress", nil)
+		if other != nil {
+			return &Error{Code: CodeIncarnationMismatch, Route: other, Message: "the key has another incarnation"}
 		}
-		if err := e.rw.rlock(ctx); err != nil {
-			return Result{}, newError(CodeUnavailable, "context ended waiting for read lock", err)
-		}
-		if !e.roReady(ref) {
-			if !e.mutating && e.unresolved == nil && e.db != nil && e.h != nil && !e.h.Deleted && e.h.Incarnation != ref.Incarnation {
-				rt := routeOf(e.h)
-				e.rw.RUnlock()
-				return Result{}, &Error{Code: CodeIncarnationMismatch, Route: rt, Message: "the key has another incarnation"}
-			}
-			e.rw.RUnlock()
+		if !warm || !n.hasWarmHead(ref.Key, ref.Incarnation) || !n.attachWarm(ctx, e, ref) {
 			n.refreshAsync(e, ref, maxAge)
-			return Result{}, newError(CodeUnavailable, "entity activation in progress", nil)
+			return newError(CodeUnavailable, "entity activation in progress", nil)
 		}
 	}
+}
+
+// serveStale describes the image a stale read of e is about to use, starting
+// a background refresh once half of maxAge elapsed; e.rw is read-locked.
+func (n *Node) serveStale(e *entity, ref Ref, schema uint32, maxAge time.Duration) (Result, error) {
 	age, hasValid := e.validAge()
 	if !hasValid || age >= maxAge/2 {
 		n.refreshAsync(e, ref, maxAge)
 	}
+	ver := Version{e.h.Incarnation, e.h.Sequence}
 	if e.h.Schema != schema {
-		ver, got := Version{e.h.Incarnation, e.h.Sequence}, e.h.Schema
-		e.rw.RUnlock()
-		return Result{}, &Error{Code: CodeSchemaMismatch, At: ver, Schema: got, Message: "stored schema differs"}
+		return Result{}, &Error{Code: CodeSchemaMismatch, At: ver, Schema: e.h.Schema, Message: "stored schema differs"}
 	}
 	behind := e.behindSince.Load()
-	syncing := behind != 0
-	stale := age
-	if syncing {
-		stale = max(time.Since(time.Unix(0, behind)), 0)
+	if !hasValid {
+		age = math.MaxInt64 // a warm file of any age: 0 would pass for fresh
+	} else if behind != 0 {
+		age = max(time.Since(time.Unix(0, behind)), 0)
 	}
-	db, ver := e.db, Version{e.h.Incarnation, e.h.Sequence}
 	e.touch()
-	var cb *cbError
-	v, err := func() ([]byte, error) {
-		defer e.rw.RUnlock()
-		return db.ReadConcurrent(ctx, scoped(math.MaxInt, func(v *engine.View) ([]byte, error) { return fn(&View{v}) }, &cb))
-	}()
-	if err != nil {
-		return Result{}, callbackError(err, cb)
-	}
-	return Result{Value: v, Version: ver, Stale: stale, Syncing: syncing}, nil
+	return Result{Version: ver, Stale: age, Syncing: behind != 0}, nil
 }
 
 // attachWarm opens key's warm-tier database file for immediate ReadStale

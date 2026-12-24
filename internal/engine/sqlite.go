@@ -16,10 +16,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -303,15 +305,19 @@ func fileDSN(path, mode string) string {
 	return (&url.URL{Scheme: "file", OmitHost: true, Path: path, RawQuery: "mode=" + mode + "&_defensive=1"}).String()
 }
 
-func (d *DB) cacheKB() int64 {
-	if d.drv != nil && d.drv.opts.CacheBytes > 0 {
-		return max(1024, d.drv.opts.CacheBytes/1024)
+func (d *Driver) cacheKB() int64 { return max(1024, d.opts.CacheBytes/1024) }
+
+// roParams are the DSN parameters of a read-only connection.
+func (d *Driver) roParams() string {
+	q := fmt.Sprintf("_defensive=1&_pragma=busy_timeout(1000)&_pragma=query_only(1)&_pragma=trusted_schema(0)&_pragma=cache_size(-%d)", d.cacheKB())
+	if d.opts.MmapBytes > 0 {
+		q += fmt.Sprintf("&_pragma=mmap_size(%d)", d.opts.MmapBytes)
 	}
-	return 1024
+	return q
 }
 
 func (d *DB) setup(maxPages uint32) error {
-	cache := fmt.Sprintf("-%d", d.cacheKB())
+	cache := fmt.Sprintf("-%d", d.drv.cacheKB())
 	settings := []struct{ set, get, want string }{
 		{"PRAGMA page_size=4096", "PRAGMA page_size", "4096"},
 		{"PRAGMA auto_vacuum=FULL", "PRAGMA auto_vacuum", "1"},
@@ -698,12 +704,12 @@ func (d *DB) dropTemp() error {
 
 // roConnector opens read-only connections on path with query_only=ON,
 // trusted_schema=OFF, cache_size and optional mmap_size, installing the
-// read-mode authorizer and rejecting commit hook once per physical connection.
+// authorizer policy and rejecting commit hook once per physical connection.
 type roConnector struct {
-	d       *sqlite.Driver
-	dsn     string
-	modules map[string]bool
-	modes   *sync.Map
+	d      *sqlite.Driver
+	dsn    string
+	policy sqlite.AuthorizerFn
+	modes  *sync.Map
 }
 
 func (c roConnector) Connect(context.Context) (driver.Conn, error) {
@@ -720,13 +726,12 @@ func (c roConnector) Connect(context.Context) (driver.Conn, error) {
 		return nil, errors.New("engine: driver connection lacks authorizer or hooks")
 	}
 	st := &roConnState{}
-	readPolicy := policy(read, c.modules)
 	reg.RegisterCommitHook(func() int32 { return 1 })
 	if err := reg.RegisterAuthorizer(func(a sqlite.AuthorizerActionCode, a1, a2, db, tv string) sqlite.AuthorizerReturnCode {
 		if st.libMode.Load() {
 			return sqlite.AuthorizerOK
 		}
-		return readPolicy(a, a1, a2, db, tv)
+		return c.policy(a, a1, a2, db, tv)
 	}); err != nil {
 		dc.Close()
 		return nil, err
@@ -743,12 +748,8 @@ func (d *DB) readPool() *sql.DB {
 	if d.ro != nil {
 		return d.ro
 	}
-	q := fmt.Sprintf("mode=ro&_defensive=1&_pragma=busy_timeout(1000)&_pragma=query_only(1)&_pragma=trusted_schema(0)&_pragma=cache_size(-%d)", d.cacheKB())
-	if d.drv != nil && d.drv.opts.MmapBytes > 0 {
-		q += fmt.Sprintf("&_pragma=mmap_size(%d)", d.drv.opts.MmapBytes)
-	}
-	dsn := (&url.URL{Scheme: "file", OmitHost: true, Path: d.path, RawQuery: q}).String()
-	ro := sql.OpenDB(roConnector{d: d.drv.sqlite, dsn: dsn, modules: d.modules, modes: &d.roModes})
+	dsn := (&url.URL{Scheme: "file", OmitHost: true, Path: d.path, RawQuery: "mode=ro&" + d.drv.roParams()}).String()
+	ro := sql.OpenDB(roConnector{d: d.drv.sqlite, dsn: dsn, policy: policy(read, d.modules), modes: &d.roModes})
 	ro.SetMaxOpenConns(8)
 	ro.SetMaxIdleConns(8)
 	d.ro = ro
@@ -810,6 +811,56 @@ func (d *DB) ReadConcurrent(ctx context.Context, fn func(*View) ([]byte, error))
 		st.libMode.Store(false)
 		err = withCleanup(err, rerr)
 	}()
+	v := &View{scope{conn: conn}}
+	return runScoped(&v.scope, func() ([]byte, error) { return fn(v) })
+}
+
+// ErrUnattachable: SQLite loads no schema under an alias if one of its views or
+// triggers names another database, main included.
+var ErrUnattachable = errors.New("engine: a view or trigger names its database (main.t), so the entity cannot be attached under an alias")
+
+// MaxAttached is SQLite's compiled-in limit of attached databases.
+const MaxAttached = 10
+
+// ReadAttached runs fn on a private read-only connection to the database
+// files, each attached under its alias, which must be a plain lowercase identifier. The
+// read-mode policy of a main database applies to every alias. The caller keeps
+// the files unchanged meanwhile, so there is no transaction to begin; the
+// connection is closed when ReadAttached returns.
+func (d *Driver) ReadAttached(ctx context.Context, files map[string]string, fn func(*View) ([]byte, error)) (result []byte, err error) {
+	readPolicy := policy(read, d.modules)
+	var modes sync.Map
+	db := sql.OpenDB(roConnector{d: d.sqlite, dsn: ":memory:?" + d.roParams(), modes: &modes,
+		policy: func(a sqlite.AuthorizerActionCode, a1, a2, db, tv string) sqlite.AuthorizerReturnCode {
+			if _, ok := files[db]; ok {
+				db = "main"
+			}
+			return readPolicy(a, a1, a2, db, tv)
+		}})
+	defer func() { err = withCleanup(err, db.Close()) }()
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { err = withCleanup(err, conn.Close()) }()
+	var st *roConnState
+	modes.Range(func(_, v any) bool { st = v.(*roConnState); return false })
+	st.libMode.Store(true)
+	for _, alias := range slices.Sorted(maps.Keys(files)) {
+		if _, err := conn.ExecContext(ctx, `ATTACH DATABASE ? AS "`+alias+`"`, fileDSN(files[alias], "ro")); err != nil {
+			if strings.Contains(err.Error(), "cannot reference objects in database") { // under the generic SQLITE_CORRUPT
+				err = fmt.Errorf("%w: %s", ErrUnattachable, alias)
+			}
+			return nil, err
+		}
+		if _, err := conn.ExecContext(ctx, fmt.Sprintf(`PRAGMA "%s".cache_size=-%d`, alias, d.cacheKB())); err != nil { // not inherited
+			return nil, err
+		}
+	}
+	if err := applyLimits(conn); err != nil { // no more ATTACH from here, whatever the mode
+		return nil, err
+	}
+	st.libMode.Store(false)
 	v := &View{scope{conn: conn}}
 	return runScoped(&v.scope, func() ([]byte, error) { return fn(v) })
 }

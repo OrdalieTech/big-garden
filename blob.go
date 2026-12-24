@@ -243,8 +243,12 @@ func (t *Tx) SetFile(name string, b *Blob) error {
 
 // File returns the file name of the image read. Application SQL may also
 // read _state_blobs (name, object, size, sha256, chunks, inline) and join
-// it with its own tables; only SetFile writes it.
+// it with its own tables; only SetFile writes it. In a ReadSet, where a name
+// may be in several entities, File is refused: query alias._state_blobs.
 func (v *View) File(ctx context.Context, name string) (Blob, bool, error) {
+	if v.set {
+		return Blob{}, false, invalid("View.File in a ReadSet: query alias._state_blobs")
+	}
 	return file(ctx, v.Query, name)
 }
 

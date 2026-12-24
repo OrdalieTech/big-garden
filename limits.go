@@ -92,8 +92,8 @@ func (l Limits) resolve() (Limits, error) {
 func (c Config) validate() (Config, error) {
 	var err error
 	switch {
-	case c.LocalDir != "" && (c.S3 != nil || c.Bucket != ""):
-		return c, invalid("Config.LocalDir cannot be combined with S3 or Bucket")
+	case c.LocalDir != "" && (c.S3 != nil || c.Bucket != "" || c.GCSXML):
+		return c, invalid("Config.LocalDir cannot be combined with S3, Bucket or GCSXML")
 	case c.LocalDir == "" && c.S3 == nil:
 		return c, invalid("Config.S3 is required")
 	case c.LocalDir == "" && c.Bucket == "":

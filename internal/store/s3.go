@@ -2,11 +2,15 @@ package store
 
 import (
 	"bytes"
+	"cmp"
 	"context"
+	"crypto/md5"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"math"
 	"math/rand/v2"
@@ -18,6 +22,7 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	awsmiddleware "github.com/aws/aws-sdk-go-v2/aws/middleware"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go/middleware"
@@ -50,8 +55,13 @@ type Counts struct {
 }
 
 // S3 is the Store over a caller-supplied SDK client. The caller's client keeps
-// its own transport, credentials and endpoint; S3 overrides only retries.
+// its own transport, credentials and endpoint; S3 overrides only retries, and
+// with GCSXML the checksum and signing options of each call.
 type S3 struct {
+	// GCSXML speaks the Google Cloud Storage XML API's dialect (D44): no
+	// x-amz-checksum headers, Accept-Encoding left unsigned, and conditional
+	// PUTs on x-goog-generation. Set it before the first call.
+	GCSXML  bool
 	client  *s3.Client
 	bucket  string
 	prefix  string        // "" or ending in "/"
@@ -98,6 +108,61 @@ func (s *S3) once(o *s3.Options) {
 			return out, md, err
 		}), middleware.Before)
 	})
+	if s.GCSXML {
+		o.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenRequired
+		o.ResponseChecksumValidation = aws.ResponseChecksumValidationWhenRequired
+		o.APIOptions = append(o.APIOptions, unsignAcceptEncoding)
+	}
+}
+
+// unsignAcceptEncoding keeps Accept-Encoding, which the server rewrites in
+// transit, out of the signature: removed before signing, set again after.
+func unsignAcceptEncoding(st *middleware.Stack) error {
+	header := func(id string, set func(http.Header)) middleware.FinalizeMiddleware {
+		return middleware.FinalizeMiddlewareFunc(id, func(ctx context.Context, in middleware.FinalizeInput,
+			next middleware.FinalizeHandler) (middleware.FinalizeOutput, middleware.Metadata, error) {
+			if r, ok := in.Request.(*smithyhttp.Request); ok {
+				set(r.Header)
+			}
+			return next.HandleFinalize(ctx, in)
+		})
+	}
+	return errors.Join(
+		st.Finalize.Insert(header("garden-unsign", func(h http.Header) { h.Del("Accept-Encoding") }), "Signing", middleware.Before),
+		st.Finalize.Insert(header("garden-identity", func(h http.Header) { h.Set("Accept-Encoding", "identity") }), "Signing", middleware.After))
+}
+
+// ifGeneration makes a PUT conditional on the object's generation ("0": absent).
+func ifGeneration(gen string) func(*s3.Options) {
+	return func(o *s3.Options) {
+		o.APIOptions = append(o.APIOptions, smithyhttp.SetHeaderValue("x-goog-if-generation-match", gen))
+	}
+}
+
+// validGen reports whether g is the generation of an existing object: a
+// decimal number, where 0 would mean "absent".
+func validGen(g string) bool {
+	return g != "" && g[0] != '0' && strings.Trim(g, "0123456789") == ""
+}
+
+// token is the opaque ETag of a reply: with GCSXML "<generation> <etag>", as
+// a PUT is conditional on the first and a GET on the second. It is "" if the
+// reply lacks a valid part.
+func (s *S3) token(etag *string, h http.Header) string {
+	if gen := h.Get("x-goog-generation"); s.GCSXML && validGen(gen) && aws.ToString(etag) != "" {
+		return gen + " " + *etag
+	} else if s.GCSXML {
+		return ""
+	}
+	return aws.ToString(etag)
+}
+
+// replyHeader is the HTTP header of a successful reply.
+func replyHeader(md middleware.Metadata) http.Header {
+	if r, ok := awsmiddleware.GetRawResponse(md).(*smithyhttp.Response); ok {
+		return r.Header
+	}
+	return nil
 }
 
 // Skew is the local clock minus the store's, from the latest reply with a
@@ -114,6 +179,10 @@ func (s *S3) get(ctx context.Context, key, ifNoneMatch string, max int64) (Objec
 	ctx, cancel := context.WithTimeout(ctx, s.attempt)
 	defer cancel()
 	in := &s3.GetObjectInput{Bucket: &s.bucket, Key: aws.String(s.prefix + key), ChecksumMode: types.ChecksumModeEnabled}
+	if s.GCSXML {
+		in.ChecksumMode = ""
+		_, ifNoneMatch, _ = strings.Cut(ifNoneMatch, " ")
+	}
 	if ifNoneMatch != "" {
 		in.IfNoneMatch = &ifNoneMatch
 	}
@@ -122,8 +191,10 @@ func (s *S3) get(ctx context.Context, key, ifNoneMatch string, max int64) (Objec
 		return Object{}, s.done(opGet, 0, 0, classify("get", key, err))
 	}
 	defer out.Body.Close()
-	if out.ContentLength == nil || out.ETag == nil || *out.ETag == "" {
-		return Object{}, s.done(opGet, 0, 0, failed("get", key, Failed, "response without Content-Length or ETag"))
+	hdr := replyHeader(out.ResultMetadata)
+	etag := s.token(out.ETag, hdr)
+	if out.ContentLength == nil || etag == "" {
+		return Object{}, s.done(opGet, 0, 0, failed("get", key, Failed, "response without Content-Length, ETag or generation"))
 	}
 	if *out.ContentLength > max {
 		return Object{}, s.done(opGet, 0, 0, failed("get", key, Failed, fmt.Sprintf("object of %d bytes exceeds %d", *out.ContentLength, max)))
@@ -134,8 +205,22 @@ func (s *S3) get(ctx context.Context, key, ifNoneMatch string, max int64) (Objec
 		return Object{}, s.done(opGet, 0, int64(len(body)), &Error{Outcome: Unknown, Op: "get", Key: key, Err: err})
 	case int64(len(body)) != *out.ContentLength:
 		return Object{}, s.done(opGet, 0, int64(len(body)), failed("get", key, Unknown, "body length differs from Content-Length"))
+	case s.GCSXML && !crc32cMatches(hdr, body):
+		return Object{}, s.done(opGet, 0, int64(len(body)), failed("get", key, Unknown, "body differs from x-goog-hash"))
 	}
-	return Object{Body: body, ETag: *out.ETag}, s.done(opGet, 0, int64(len(body)), nil)
+	return Object{Body: body, ETag: etag}, s.done(opGet, 0, int64(len(body)), nil)
+}
+
+// crc32cMatches checks body against the reply's x-goog-hash, if it has a
+// crc32c: heads carry no digest of their own.
+func crc32cMatches(h http.Header, body []byte) bool {
+	for _, v := range strings.Split(strings.Join(h.Values("x-goog-hash"), ","), ",") {
+		if sum, ok := strings.CutPrefix(strings.TrimSpace(v), "crc32c="); ok {
+			crc := crc32.Checksum(body, crc32.MakeTable(crc32.Castagnoli))
+			return sum == base64.StdEncoding.EncodeToString(binary.BigEndian.AppendUint32(nil, crc))
+		}
+	}
+	return true
 }
 
 func (s *S3) PutImmutable(ctx context.Context, key string, body []byte) error {
@@ -152,7 +237,7 @@ func (s *S3) PutCAS(ctx context.Context, key string, body []byte, ifMatch string
 }
 
 // put makes one physical conditional PUT: If-Match ifMatch, or
-// If-None-Match: * when ifMatch is "".
+// If-None-Match: * when ifMatch is "" (with GCSXML, on the generation).
 func (s *S3) put(ctx context.Context, op, key string, body []byte, ifMatch string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, s.attempt)
 	defer cancel()
@@ -160,15 +245,27 @@ func (s *S3) put(ctx context.Context, op, key string, body []byte, ifMatch strin
 	// verify the stored bytes end to end.
 	in := &s3.PutObjectInput{Bucket: &s.bucket, Key: aws.String(s.prefix + key), ChecksumAlgorithm: types.ChecksumAlgorithmCrc32,
 		Body: bytes.NewReader(body), ContentLength: aws.Int64(int64(len(body)))}
-	if ifMatch == "" {
+	opts := []func(*s3.Options){s.once}
+	switch gen, _, ok := strings.Cut(ifMatch, " "); {
+	case s.GCSXML && ifMatch != "" && (!ok || !validGen(gen)): // never sent: it could not be conditional on that object
+		return "", failed(op, key, Failed, "token without a generation")
+	case s.GCSXML:
+		sum := md5.Sum(body)
+		in.ChecksumAlgorithm, in.ContentMD5 = "", b64(sum[:])
+		opts = append(opts, ifGeneration(cmp.Or(gen, "0")))
+	case ifMatch == "":
 		in.IfNoneMatch = aws.String("*")
-	} else {
+	default:
 		in.IfMatch = &ifMatch
 	}
-	out, err := s.client.PutObject(ctx, in, s.once)
-	if err == nil && op == "cas" && (out.ETag == nil || *out.ETag == "") {
+	out, err := s.client.PutObject(ctx, in, opts...)
+	etag := ""
+	if err == nil {
+		etag = s.token(out.ETag, replyHeader(out.ResultMetadata))
+	}
+	if err == nil && op == "cas" && etag == "" {
 		// Applied, but the next CAS needs the token: let resolve read it.
-		err = failed(op, key, Unknown, "success without ETag")
+		err = failed(op, key, Unknown, "success without ETag or generation")
 	} else if err != nil {
 		err = classify(op, key, err)
 	}
@@ -178,7 +275,7 @@ func (s *S3) put(ctx context.Context, op, key string, body []byte, ifMatch strin
 	if err != nil {
 		return "", s.done(opPut, int64(len(body)), 0, err)
 	}
-	return aws.ToString(out.ETag), s.done(opPut, int64(len(body)), 0, nil)
+	return etag, s.done(opPut, int64(len(body)), 0, nil)
 }
 
 func (s *S3) List(ctx context.Context, prefix, after string, limit int) ([]Entry, bool, error) {
@@ -338,14 +435,49 @@ func partSizeFor(size int64) int64 {
 	return part
 }
 
+// partMD5s reads body once and returns the MD5 of each part, for the server
+// to check what it receives, or an error unless the whole matches sum.
+func partMD5s(ctx context.Context, key string, body io.ReaderAt, size, partSize int64, sum [32]byte) ([]*string, error) {
+	var parts []*string
+	whole := sha256.New()
+	for off := int64(0); off == 0 || off < size; off += partSize {
+		if err := ctx.Err(); err != nil {
+			return nil, &Error{Outcome: Unknown, Op: "put", Key: key, Err: err}
+		}
+		part := md5.New()
+		n := min(partSize, size-off)
+		if _, err := io.CopyN(io.MultiWriter(whole, part), io.NewSectionReader(body, off, n), n); err != nil { // EOF if short
+			return nil, &Error{Outcome: Failed, Op: "put", Key: key, Err: err}
+		}
+		parts = append(parts, b64(part.Sum(nil)))
+	}
+	if [32]byte(whole.Sum(nil)) != sum {
+		return nil, failed("put", key, Failed, "body differs from its SHA-256")
+	}
+	return parts, nil
+}
+
 func (s *S3) PutFile(ctx context.Context, key string, body io.ReaderAt, size int64, sum [32]byte) error {
-	k := aws.String(s.prefix + key)
+	k, partSize := aws.String(s.prefix+key), partSizeFor(size)
+	var md5s []*string
+	if s.GCSXML { // no SHA-256 for the server to check: check it here, before anything is sent
+		var err error
+		if md5s, err = partMD5s(ctx, key, body, size, partSize, sum); err != nil {
+			return err
+		}
+	}
 	if size <= PartBytes {
 		return retry(ctx, func() error {
 			ctx, cancel := s.sized(ctx, size)
 			defer cancel()
-			_, err := s.client.PutObject(ctx, &s3.PutObjectInput{Bucket: &s.bucket, Key: k, Body: io.NewSectionReader(body, 0, size),
-				ContentLength: aws.Int64(size), ChecksumSHA256: b64(sum[:]), IfNoneMatch: aws.String("*")}, s.once)
+			in, opts := &s3.PutObjectInput{Bucket: &s.bucket, Key: k, Body: io.NewSectionReader(body, 0, size),
+				ContentLength: aws.Int64(size)}, []func(*s3.Options){s.once}
+			if s.GCSXML {
+				in.ContentMD5, opts = md5s[0], append(opts, ifGeneration("0"))
+			} else {
+				in.ChecksumSHA256, in.IfNoneMatch = b64(sum[:]), aws.String("*")
+			}
+			_, err := s.client.PutObject(ctx, in, opts...)
 			return s.done(opPut, size, 0, classify("put", key, err))
 		})
 	}
@@ -353,8 +485,11 @@ func (s *S3) PutFile(ctx context.Context, key string, body io.ReaderAt, size int
 	if err := retry(ctx, func() (err error) {
 		actx, cancel := context.WithTimeout(ctx, s.attempt)
 		defer cancel()
-		up, err = s.client.CreateMultipartUpload(actx, &s3.CreateMultipartUploadInput{Bucket: &s.bucket, Key: k,
-			ChecksumAlgorithm: types.ChecksumAlgorithmSha256}, s.once)
+		in := &s3.CreateMultipartUploadInput{Bucket: &s.bucket, Key: k}
+		if !s.GCSXML {
+			in.ChecksumAlgorithm = types.ChecksumAlgorithmSha256
+		}
+		up, err = s.client.CreateMultipartUpload(actx, in, s.once)
 		return s.done(opPut, 0, 0, classify("put", key, err))
 	}); err != nil {
 		return err
@@ -367,20 +502,16 @@ func (s *S3) PutFile(ctx context.Context, key string, body io.ReaderAt, size int
 			s.client.AbortMultipartUpload(actx, &s3.AbortMultipartUploadInput{Bucket: &s.bucket, Key: k, UploadId: up.UploadId}, s.once)
 		}
 	}()
-	partSize := partSizeFor(size)
 	parts := make([]types.CompletedPart, (size+partSize-1)/partSize)
 	errs := make([]error, len(parts))
 	var failed atomic.Bool
 	sem, wg := make(chan struct{}, 4), sync.WaitGroup{}
+dispatch:
 	for i := range parts {
-		if ctx.Err() != nil || failed.Load() {
-			break
-		}
 		select {
 		case sem <- struct{}{}:
-		case <-ctx.Done():
-			errs[i] = &Error{Outcome: Unknown, Op: "put", Key: key, Err: ctx.Err()}
-			break
+		case <-ctx.Done(): // reported after wg.Wait
+			break dispatch
 		}
 		if ctx.Err() != nil || failed.Load() {
 			<-sem
@@ -390,17 +521,23 @@ func (s *S3) PutFile(ctx context.Context, key string, body io.ReaderAt, size int
 			defer func() { <-sem }()
 			off := int64(i) * partSize
 			part := io.NewSectionReader(body, off, min(partSize, size-off))
-			h := sha256.New()
-			if _, errs[i] = io.Copy(h, part); errs[i] != nil {
-				failed.Store(true)
-				return
+			in := &s3.UploadPartInput{Bucket: &s.bucket, Key: k, UploadId: up.UploadId,
+				PartNumber: aws.Int32(int32(i + 1)), Body: part, ContentLength: aws.Int64(part.Size())}
+			if s.GCSXML {
+				in.ContentMD5 = md5s[i]
+			} else {
+				h := sha256.New()
+				if _, errs[i] = io.Copy(h, part); errs[i] != nil {
+					failed.Store(true)
+					return
+				}
+				in.ChecksumSHA256 = b64(h.Sum(nil))
 			}
 			errs[i] = retry(ctx, func() error {
 				ctx, cancel := s.sized(ctx, part.Size())
 				defer cancel()
 				part.Seek(0, io.SeekStart)
-				out, err := s.client.UploadPart(ctx, &s3.UploadPartInput{Bucket: &s.bucket, Key: k, UploadId: up.UploadId,
-					PartNumber: aws.Int32(int32(i + 1)), Body: part, ContentLength: aws.Int64(part.Size()), ChecksumSHA256: b64(h.Sum(nil))}, s.once)
+				out, err := s.client.UploadPart(ctx, in, s.once)
 				if err == nil {
 					parts[i] = types.CompletedPart{ETag: out.ETag, PartNumber: aws.Int32(int32(i + 1)), ChecksumSHA256: out.ChecksumSHA256}
 				}
