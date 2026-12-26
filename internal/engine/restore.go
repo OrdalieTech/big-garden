@@ -229,7 +229,7 @@ func (d *DB) CatchUp(ctx context.Context, maxPages uint32, h *head.Head, refs []
 	if len(refs) == 0 || len(refs) != len(objs) || h.PageCount > maxPages {
 		return nil, errors.New("engine: invalid catch-up objects or page limit")
 	}
-	path, drv, img := d.path, d.drv, d.pub
+	path := d.path
 	if err := d.close(); err != nil {
 		removeFiles(path)
 		return nil, err
@@ -239,34 +239,10 @@ func (d *DB) CatchUp(ctx context.Context, maxPages uint32, h *head.Head, refs []
 		removeFiles(path)
 		return nil, err
 	}
-	pages := make([]uint32, len(refs))
-	for i, ref := range refs {
-		if img, pages[i], err = apply(ctx, f, img, ref, objs[i], i == 0); err != nil {
-			break
-		}
-	}
-	if err == nil && (img != Image{h.Sequence, h.PageCount, h.DatabaseChecksum}) {
-		err = fmt.Errorf("%w: caught-up image %+v differs from the head", ErrCorrupt, img)
-	}
-	if err = errors.Join(err, f.Close()); err != nil {
-		removeFiles(path)
-		return nil, err
-	}
-	reopened, err := open(ctx, drv, path, maxPages)
+	reopened, pages, err := d.finishCatchUp(ctx, f, maxPages, h, refs, objs, nil)
 	if err != nil {
-		removeFiles(path)
 		return nil, err
 	}
-	m, err := reopened.Meta()
-	if err == nil && (m.Namespace != h.Namespace || m.Key != h.Key || m.Incarnation != h.Incarnation ||
-		m.Schema != h.Schema || m.Sequence != h.Sequence) {
-		err = fmt.Errorf("%w: _state_meta does not match the head after catch-up", ErrCorrupt)
-	}
-	if err != nil {
-		reopened.Discard()
-		return nil, err
-	}
-	reopened.pub = img
 	d.db, d.conn, d.main, d.pub = reopened.db, reopened.conn, reopened.main, reopened.pub
 	return pages, nil
 }
@@ -290,6 +266,13 @@ func (d *DB) CatchUpCopy(ctx context.Context, stagePath string, maxPages uint32,
 	}
 	err = copyFileCtx(ctx, dst, src)
 	err = errors.Join(err, src.Close())
+	return d.finishCatchUp(ctx, dst, maxPages, h, refs, objs, err)
+}
+
+// The in-place and staged paths admit exactly the same images. Finish the
+// copy, if any, before changing a page. Always close the file on failure.
+func (d *DB) finishCatchUp(ctx context.Context, dst *os.File, maxPages uint32, h *head.Head, refs []head.Ref, objs []io.ReaderAt, err error) (*DB, []uint32, error) {
+	stagePath := dst.Name()
 	img := d.pub
 	pages := make([]uint32, len(refs))
 	if err == nil {
