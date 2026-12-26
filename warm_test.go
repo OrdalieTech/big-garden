@@ -725,7 +725,7 @@ func TestWarmQueuedFollowerAdvances(t *testing.T) {
 	}
 }
 
-func warmBehind(t *testing.T) (*storetest.Mem, *Node, Ref) {
+func warmBehind(t *testing.T, deltas int) (*storetest.Mem, *Node, Ref) {
 	t.Helper()
 	mem, dir := storetest.NewMem(), t.TempDir()
 	writer := testNode(t, mem, "writer", nil)
@@ -738,14 +738,17 @@ func warmBehind(t *testing.T) (*storetest.Mem, *Node, Ref) {
 	if err := reader.Close(bg); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := writer.Update(bg, ref, newReq(t, "update", 1), put("k", hex.EncodeToString(random(40<<10)))); err != nil {
-		t.Fatal(err)
+	for range deltas {
+		if _, err := writer.Update(bg, ref, newReq(t, "update", 1), put("k", hex.EncodeToString(random(40<<10)))); err != nil {
+			t.Fatal(err)
+		}
 	}
 	return mem, warmNode(t, mem, "reader", dir, nil), ref
 }
 
 func TestWarmStrongDeltaRetry(t *testing.T) {
-	mem, n, ref := warmBehind(t)
+	const deltas = 3
+	mem, n, ref := warmBehind(t, deltas)
 	before := lastSeq(mem)
 	var failed atomic.Bool
 	mem.SetPlan(func(at storetest.Attempt) storetest.MemFault {
@@ -757,9 +760,9 @@ func TestWarmStrongDeltaRetry(t *testing.T) {
 	if got := readAll(t, n, ref); len(got["k"]) != 80<<10 {
 		t.Fatal("missing updated row")
 	}
-	want := 2
+	want := deltas + 1
 	if testKey() != nil {
-		want++ // sealed header
+		want += deltas // sealed headers
 	}
 	if gets := objectGets(mem, before); gets != want || n.Stats().CatchUps != 1 {
 		t.Fatalf("want %d delta GETs and one catch-up, got %d GETs and %d catch-ups", want, gets, n.Stats().CatchUps)
@@ -767,7 +770,7 @@ func TestWarmStrongDeltaRetry(t *testing.T) {
 }
 
 func TestWarmStrongDeltaRejected(t *testing.T) {
-	mem, n, ref := warmBehind(t)
+	mem, n, ref := warmBehind(t, 1)
 	before := lastSeq(mem)
 	mem.SetPlan(func(at storetest.Attempt) storetest.MemFault {
 		if at.Op == "get" && strings.Contains(at.Key, "/objects/") {
@@ -783,7 +786,7 @@ func TestWarmStrongDeltaRejected(t *testing.T) {
 }
 
 func TestWarmFollowerDeltaRetry(t *testing.T) {
-	mem, n, ref := warmBehind(t)
+	mem, n, ref := warmBehind(t, 1)
 	e, err := n.entity(ref.Key)
 	if err != nil {
 		t.Fatal(err)

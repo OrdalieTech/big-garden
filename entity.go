@@ -670,11 +670,29 @@ func (c *countedStream) Read(p []byte) (int, error) {
 
 func (c *countedStream) Close() error { return c.rc.Close() }
 
+func (n *Node) fetchLink(ctx context.Context, r head.Ref, dst *spool, downloaded *atomic.Uint64) error {
+	body, err := n.st.Open(ctx, r.Key, 0, int64(r.Bytes))
+	if err != nil {
+		return err
+	}
+	h := sha256.New()
+	k, err := io.Copy(io.MultiWriter(dst, h), body)
+	body.Close()
+	downloaded.Add(uint64(k))
+	if err != nil && !errors.Is(err, store.ErrSealBroken) {
+		return &store.Error{Outcome: store.Unknown, Op: "get", Key: r.Key, Err: err}
+	}
+	if err != nil || uint64(k) != r.Bytes || [32]byte(h.Sum(nil)) != r.SHA256 {
+		return engine.ErrCorrupt
+	}
+	return nil
+}
+
 // objects GETs the links refs of h, four at a time, each streamed into a
 // spool (D34) and checked for its length and SHA-256. h's tail, if refs ends with it, is read from h.
 // err is the first failure, a store error before NotFound or corruption;
 // done removes the spools.
-func (n *Node) objects(ctx context.Context, refs []head.Ref, h *head.Head, downloaded *atomic.Uint64) (_ []io.ReaderAt, done func(), _ error) {
+func (n *Node) objects(ctx context.Context, refs []head.Ref, h *head.Head, downloaded *atomic.Uint64, retry bool) (_ []io.ReaderAt, done func(), _ error) {
 	tail := h.Tail != nil && len(refs) > 0 && refs[len(refs)-1] == h.Tail.Ref()
 	if tail {
 		refs = refs[:len(refs)-1]
@@ -692,21 +710,13 @@ func (n *Node) objects(ctx context.Context, refs []head.Ref, h *head.Head, downl
 		wg.Go(func() {
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			body, err := n.st.Open(ctx, r.Key, 0, int64(r.Bytes))
-			if err == nil {
-				h := sha256.New()
-				var k int64
-				k, err = io.Copy(io.MultiWriter(spools[i], h), body)
-				body.Close()
-				switch {
-				case errors.Is(err, store.ErrSealBroken):
-					err = engine.ErrCorrupt
-				case err != nil:
-					err = &store.Error{Outcome: store.Unknown, Op: "get", Key: r.Key, Err: err}
-				case uint64(k) != r.Bytes || [32]byte(h.Sum(nil)) != r.SHA256:
-					err = engine.ErrCorrupt
-				}
-				downloaded.Add(uint64(k))
+			err := n.fetchLink(ctx, r, spools[i], downloaded)
+			// A cold restore would fetch the whole snapshot and all
+			// links. Retry just a failed GET, never a local spool error.
+			if _, local := errors.AsType[*os.PathError](err); retry && !local && !miss(err) && store.OutcomeOf(err) == store.Unknown && pause(ctx, rand.N(50*time.Millisecond)) == nil {
+				spools[i].Close()
+				spools[i] = n.spool()
+				err = n.fetchLink(ctx, r, spools[i], downloaded)
 			}
 			objs[i], errs[i] = spools[i].ReaderAt(), err
 		})
@@ -762,13 +772,7 @@ func (n *Node) warmRestore(ctx context.Context, e *entity, h *head.Head, forRead
 	pages := w.replayPages(refs[:i])
 	failpoint("warm.claim")
 	if (pages != nil || forRead) && i > 0 && w.Image.Sequence <= h.Sequence {
-		objs, done, err := n.objects(ctx, refs[i:], h, &n.counters.activationBytes)
-		// A cold restore would download the snapshot just to retry the
-		// same suffix. Retry the suffix alone after a transient failure.
-		if !miss(err) && store.OutcomeOf(err) == store.Unknown && pause(ctx, rand.N(50*time.Millisecond)) == nil {
-			done()
-			objs, done, err = n.objects(ctx, refs[i:], h, &n.counters.activationBytes)
-		}
+		objs, done, err := n.objects(ctx, refs[i:], h, &n.counters.activationBytes, true)
 		defer done()
 		failpoint("warm.apply.mid")   // the kill lands inside Restore's overlay
 		if err != nil && !miss(err) { // the store, not the file: keep it for the next attempt

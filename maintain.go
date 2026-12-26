@@ -119,7 +119,7 @@ func (n *Node) maintain(e *entity, snapshot bool) bool {
 			return false
 		}
 		run := h.Deltas[i : i+fanout]
-		objs, done, err := n.objects(ctx, run, h, new(atomic.Uint64)) // four at a time: the gate is held
+		objs, done, err := n.objects(ctx, run, h, new(atomic.Uint64), false) // four at a time: the gate is held
 		defer done()
 		if err != nil {
 			return false

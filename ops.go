@@ -917,7 +917,7 @@ checkHead:
 				// delta GET failures without advancing its freshness.
 				e.unverified = false
 			}
-			objs, done, oerr := n.objects(ctx, refs[i:], cur, &n.counters.activationBytes)
+			objs, done, oerr := n.objects(ctx, refs[i:], cur, &n.counters.activationBytes, false)
 			if oerr == nil {
 				oerr = engine.CheckObjects(refs[i:], objs)
 			}
