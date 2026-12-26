@@ -466,7 +466,9 @@ func TestReadSetUnknownAge(t *testing.T) {
 	if err := n.Close(bg); err != nil {
 		t.Fatal(err)
 	}
-	n = warmNode(t, st, "a", dir, nil)
+	// The gate has one slot per recovery. Reserving one default slot
+	// would leave seven free to validate e1 before the second read.
+	n = warmNode(t, st, "a", dir, func(l *Limits) { l.Recoveries = 1 })
 	readAll(t, n, es[0].Ref) // proves e0 only
 	n.verifyWarm.Lock()      // holds back the check of e1
 	ms := map[string]Member{"a": es[0], "b": es[1]}
