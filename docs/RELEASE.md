@@ -1,3 +1,11 @@
+# Patch v0.6.1 (2026-12-26)
+
+A transient error completing an immutable multipart upload now retries just the completion request. The upload ID and manifest stay fixed. The same four-attempt bound, per-attempt timeout, full jitter and caller deadline apply. A definite denial stops retries. If a reply was lost, a subsequent rejection cannot establish that the object was never written. Without a confirmed success, that outcome remains `Unknown`. Conditional head writes and the storage format are unchanged.
+
+Verification used Go 1.26.2. The fault test checks the part count, uploaded bytes, completion bodies and aborts for throttling, a 503, a 200 response carrying an error, a lost response followed by NoSuchUpload, refusal and exhaustion. `go vet ./...`, `go test ./...` and the storage race suite passed. The root, store, fixture, kit and example packages also passed on the pinned local RustFS image via Docker. No remote endpoint qualification was run for this patch.
+
+The footprint check still exceeds the 8,300 production-line budget. The same tool measured 9,305 lines on v0.6.0 and 9,317 on this patch. File, API and module counts are unchanged.
+
 # Milestone v0.6.0 (2026-12-24)
 
 v0.5.0 plus D43–D45, multipart cancellation hardening, and the sealed heap-flake fix:

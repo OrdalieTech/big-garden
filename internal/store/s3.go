@@ -555,12 +555,27 @@ dispatch:
 	if err := ctx.Err(); err != nil {
 		return &Error{Outcome: Unknown, Op: "put", Key: key, Err: err}
 	}
-	cctx, ccancel := context.WithTimeout(ctx, s.attempt)
-	defer ccancel()
-	_, err := s.client.CompleteMultipartUpload(cctx, &s3.CompleteMultipartUploadInput{Bucket: &s.bucket, Key: k, UploadId: up.UploadId,
-		MultipartUpload: &types.CompletedMultipartUpload{Parts: parts}}, s.once) // not retried: a lost reply is Unknown
+	// Retry only the completion of this upload, never its parts. A
+	// rejection such as NoSuchUpload after a lost reply cannot establish
+	// whether an earlier attempt applied.
+	in := &s3.CompleteMultipartUploadInput{Bucket: &s.bucket, Key: k, UploadId: up.UploadId,
+		MultipartUpload: &types.CompletedMultipartUpload{Parts: parts}}
+	var unknown error
+	err := retry(ctx, func() error {
+		actx, cancel := context.WithTimeout(ctx, s.attempt)
+		defer cancel()
+		_, err := s.client.CompleteMultipartUpload(actx, in, s.once)
+		err = s.done(opPut, 0, 0, classify("put", key, err))
+		if OutcomeOf(err) == Unknown {
+			unknown = err
+		}
+		return err
+	})
 	complete = err == nil
-	return s.done(opPut, 0, 0, classify("put", key, err))
+	if !complete && unknown != nil {
+		return unknown
+	}
+	return err
 }
 
 func (s *S3) Copy(ctx context.Context, from, to string) error {

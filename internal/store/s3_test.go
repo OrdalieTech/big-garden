@@ -473,3 +473,79 @@ func TestPutFileCancel(t *testing.T) {
 		})
 	}
 }
+
+// A transient failure completing an immutable multipart upload need not
+// discard already uploaded parts. A lost reply followed by NoSuchUpload
+// still cannot tell us whether the original completion succeeded.
+func TestPutFileCompleteRetry(t *testing.T) {
+	const embeddedError = -1 // CompleteMultipartUpload may send HTTP 200 before the server finishes.
+	body := make([]byte, store.PartBytes+1)
+	sum := sha256.Sum256(body)
+	for _, tc := range []struct {
+		name    string
+		replies []int
+		want    store.Outcome
+	}{
+		{"transient", []int{503, 200}, store.OK},
+		{"embedded", []int{embeddedError, 200}, store.OK},
+		{"throttled", []int{429, 200}, store.OK},
+		{"lost", []int{0, 404}, store.Unknown},
+		{"ambiguousThenDenied", []int{503, 403}, store.Unknown},
+		{"denied", []int{403}, store.Failed},
+		{"exhausted", []int{503, 503, 503, 503}, store.Unknown},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var parts atomic.Int32
+			var started, completed, aborted int
+			var manifest string
+			rt := roundTripper(func(r *http.Request) (*http.Response, error) {
+				status, reply := 200, ""
+				switch {
+				case r.Method == http.MethodPost && r.URL.Query().Has("uploads"):
+					started++
+					reply = "<InitiateMultipartUploadResult><UploadId>u</UploadId></InitiateMultipartUploadResult>"
+				case r.Method == http.MethodPut:
+					parts.Add(1)
+				case r.Method == http.MethodDelete:
+					aborted++
+					status = 204
+				case r.Method == http.MethodPost && r.URL.Query().Get("uploadId") == "u":
+					data, err := io.ReadAll(r.Body)
+					if err != nil || len(data) == 0 || completed > 0 && manifest != string(data) {
+						t.Fatalf("completion manifest changed: %v", err)
+					}
+					manifest = string(data)
+					if completed >= len(tc.replies) {
+						t.Fatal("extra completion request")
+					}
+					status = tc.replies[completed]
+					completed++
+					if status == 0 {
+						return nil, io.ErrUnexpectedEOF
+					}
+					reply = "<CompleteMultipartUploadResult><ETag>x</ETag></CompleteMultipartUploadResult>"
+					if status == embeddedError {
+						status, reply = 200, "<Error><Code>InternalError</Code></Error>"
+					}
+					if status >= 400 {
+						reply = fmt.Sprintf("<Error><Code>%s</Code></Error>", map[int]string{429: "SlowDown", 503: "SlowDown", 404: "NoSuchUpload", 403: "AccessDenied"}[status])
+					}
+				default:
+					t.Errorf("unexpected request %s %s", r.Method, r.URL)
+				}
+				return &http.Response{StatusCode: status, Header: http.Header{"Etag": {`"p"`}}, Body: io.NopCloser(strings.NewReader(reply)), Request: r}, nil
+			})
+			ep := storetest.Endpoint{URL: "http://127.0.0.1:1", Region: "auto", AccessKey: "a", SecretKey: "s"}
+			s := store.NewS3(ep.Client(&http.Client{Transport: rt}), "b", "ns", attempt)
+			err := s.PutFile(ctx(t), "f", bytes.NewReader(body), int64(len(body)), sum)
+			want(t, err, tc.want)
+			if n := s.Counts(); n.Attempts[1] != uint64(3+len(tc.replies)) || n.Uploaded[1] != uint64(len(body)) {
+				t.Fatalf("unexpected upload counts: %+v", n)
+			}
+			if started != 1 || parts.Load() != 2 || completed != len(tc.replies) ||
+				err == nil && aborted != 0 || err != nil && aborted != 1 {
+				t.Fatalf("starts=%d parts=%d completions=%d aborts=%d", started, parts.Load(), completed, aborted)
+			}
+		})
+	}
+}
