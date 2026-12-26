@@ -756,11 +756,11 @@ func (n *Node) warmRestore(ctx context.Context, e *entity, h *head.Head, forRead
 	path := filepath.Join(n.dir, head.NewID().String()+".db")
 	w, indexed := n.claimWarm(e.key, path)
 	if !indexed {
-		if !forRead || ctx.Err() != nil {
+		if ctx.Err() != nil {
 			return nil, nil, nil
 		}
 		var ok bool
-		if w, ok = n.claimLate(h, path); !ok {
+		if w, ok = n.claimLate(h, path, forRead); !ok {
 			return nil, nil, nil
 		}
 	}

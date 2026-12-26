@@ -193,6 +193,130 @@ func TestWarmAfterOpen(t *testing.T) {
 	}
 }
 
+// A successor can open while its predecessor is still running. Once the
+// predecessor closes, even the first mutation can use its exact image.
+// A second claimant must restore independently while the first holds it.
+func TestWarmWriterAfterOpen(t *testing.T) {
+	for _, mode := range []string{"restart", "takeover", "salvaged", "missing", "damaged", "missing counts", "stale", "already claimed"} {
+		t.Run(mode, func(t *testing.T) {
+			mem, dir := storetest.NewMem(), t.TempDir()
+			owner := warmNode(t, mem, "owner", dir, nil)
+			ref, _, err := owner.Create(bg, "late", newReq(t, "create", 1), createKV)
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeN(t, owner, ref, 0, 1)
+			id := "owner"
+			if mode == "takeover" {
+				id = "successor"
+			}
+			writer := warmNode(t, mem, id, dir, nil)
+			if err := owner.Close(bg); err != nil {
+				t.Fatal(err)
+			}
+			hash := filepath.Base(head.EntityDir(ref.Key))
+			name := filepath.Join(writer.warmDir, hash)
+			switch mode {
+			case "salvaged":
+				// Simulate a settled session left behind by a crash. A peer
+				// opening after the writer will salvage this pair.
+				dead := filepath.Join(dir, head.NewID().String())
+				if err := os.Mkdir(dead, 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(dead, "lock"), nil, 0600); err != nil {
+					t.Fatal(err)
+				}
+				db := filepath.Join(dead, "image.db")
+				if err := os.Rename(name+".db", db); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Rename(name+".json", db+".warm.json"); err != nil {
+					t.Fatal(err)
+				}
+				if warmNode(t, mem, "salvager", dir, nil).Stats().WarmEntities != 1 {
+					t.Fatal("peer did not salvage settled image")
+				}
+			case "missing":
+				if err := os.Remove(name + ".db"); err != nil {
+					t.Fatal(err)
+				}
+			case "damaged":
+				data, err := os.ReadFile(name + ".db")
+				if err != nil {
+					t.Fatal(err)
+				}
+				data[len(data)-1] ^= 1
+				if err := os.WriteFile(name+".db", data, 0600); err != nil {
+					t.Fatal(err)
+				}
+			case "missing counts":
+				w := owner.warm[hash]
+				refs := links(w.Head)
+				delete(w.Pages, refs[len(refs)-1].SHA256)
+				data, err := json.Marshal(w)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(name+".json", data, 0600); err != nil {
+					t.Fatal(err)
+				}
+			case "stale":
+				other := warmNode(t, mem, id, t.TempDir(), nil)
+				if _, err := other.Update(bg, ref, newReq(t, "advance", 1), put("k0", "newer")); err != nil {
+					t.Fatal(err)
+				}
+			case "already claimed":
+				reader := warmNode(t, mem, "reader", dir, nil)
+				wantRows(t, reader, ref, 1)
+				if reader.Stats().WarmHits != 1 {
+					t.Fatal("reader did not claim the parked image")
+				}
+			}
+			before := lastSeq(mem)
+			if mode == "takeover" {
+				_, err := writer.Update(bg, ref, newReq(t, "denied", 1), put("denied", "bad"))
+				wantCode(t, err, CodeNotOwner)
+				takeOver(t, writer, ref.Key)
+			}
+			if mode == "missing counts" {
+				takeOver(t, writer, ref.Key)
+				// A read still benefits from the intact image skipped by the writer.
+				reader := warmNode(t, mem, "reader", dir, nil)
+				wantRows(t, reader, ref, 1)
+				if reader.Stats().WarmHits != 1 {
+					t.Fatal("incomplete replay counts cost a verified read")
+				}
+			}
+			writeN(t, writer, ref, 1, 1)
+			gets, s := objectGets(mem, before), writer.Stats()
+			t.Logf("object GETs=%d activation bytes=%d", gets, s.ActivationBytes)
+			hit := mode == "restart" || mode == "takeover" || mode == "salvaged"
+			if (gets == 0) != hit || (s.ActivationBytes == 0) != hit || (s.WarmHits == 1) != hit ||
+				s.Activations != 1 || s.WarmEntities != 0 || s.CacheBytes > writer.cfg.Limits.CacheBytes {
+				t.Fatalf("unexpected activation %+v", s)
+			}
+			if mode == "stale" {
+				if _, err := os.Stat(name + ".db"); err != nil {
+					t.Fatalf("ineligible file moved: %v", err)
+				}
+			}
+			if err := writer.Evict(bg, ref); err != nil {
+				t.Fatal(err)
+			}
+			got := readAll(t, writer, ref)
+			next := strings.Repeat("v", 3000)
+			old := next
+			if mode == "stale" {
+				old = "newer"
+			}
+			if len(got) != 2 || got["k0"] != old || got["k1"] != next {
+				t.Fatal("published rows differ after cold recovery")
+			}
+		})
+	}
+}
+
 func TestWarmTier(t *testing.T) {
 	plaintextOnly(t)
 	mem := storetest.NewMem()

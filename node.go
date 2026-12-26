@@ -466,10 +466,10 @@ func (n *Node) claimWarm(key, path string) (warmFile, bool) {
 	return w, ok && os.Rename(name+".db", path) == nil
 }
 
-// claimLate checks just this key when a peer parked it after Open. Called
-// only by the verified read path with space already reserved for h. A stale,
-// torn or larger hint cannot trigger an overlay or admit an oversized file.
-func (n *Node) claimLate(h *head.Head, path string) (warmFile, bool) {
+// claimLate checks just this key when a peer parked it after Open.
+// Space is reserved for h and Restore checks the entire file. Accept only
+// the exact image, and for writes require every replay count before moving it.
+func (n *Node) claimLate(h *head.Head, path string, forRead bool) (warmFile, bool) {
 	name := filepath.Join(n.warmDir, filepath.Base(head.EntityDir(h.Key)))
 	db := name + ".db"
 	before, err := os.Lstat(db)
@@ -489,7 +489,8 @@ func (n *Node) claimLate(h *head.Head, path string) (warmFile, bool) {
 	var w warmFile
 	if err != nil || len(b) > 2*head.MaxHeadBytes || json.Unmarshal(b, &w) != nil || w.Key != h.Key ||
 		w.Head == nil || w.Head.Namespace != n.ns || w.Head.Key != h.Key || w.Head.Incarnation != h.Incarnation ||
-		w.Head.Deleted || w.Head.Validate() != nil || w.Image != imageOf(h) || imageOf(w.Head) != w.Image {
+		w.Head.Deleted || w.Head.Validate() != nil || w.Image != imageOf(h) || imageOf(w.Head) != w.Image ||
+		!forRead && w.replayPages(links(h)) == nil {
 		return warmFile{}, false
 	}
 	if os.Rename(db, path) != nil {
