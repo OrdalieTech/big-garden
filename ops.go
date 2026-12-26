@@ -923,6 +923,9 @@ checkHead:
 					}
 					goto restore
 				}
+				// The base passed its full check. Keep it verified across
+				// delta GET failures without advancing its freshness.
+				e.unverified = false
 			}
 			objs, done, oerr := n.objects(ctx, refs[i:], cur, &n.counters.activationBytes)
 			if oerr == nil {

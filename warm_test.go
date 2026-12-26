@@ -781,3 +781,38 @@ func TestWarmStrongDeltaRejected(t *testing.T) {
 		t.Fatalf("want one rejected GET and a parked base, got %d GETs and %d warm entities", gets, n.Stats().WarmEntities)
 	}
 }
+
+func TestWarmFollowerDeltaRetry(t *testing.T) {
+	mem, n, ref := warmBehind(t)
+	e, err := n.entity(ref.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer n.drop(e)
+	if !n.attachWarm(bg, e, ref) {
+		t.Fatal("warm attach failed")
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	base := e.db
+	mem.SetPlan(func(at storetest.Attempt) storetest.MemFault {
+		if at.Op == "get" && strings.Contains(at.Key, "/objects/") {
+			return storetest.MemFault{Reject: store.Unknown}
+		}
+		return storetest.MemFault{}
+	})
+	wantCode(t, n.syncFollower(bg, e, ref), CodeUnavailable)
+	if _, valid := e.validAge(); valid || e.behindSince.Load() == 0 || e.h.Sequence != 1 || e.etag != "" {
+		t.Fatal("failed delta admitted a stale base")
+	}
+	if e.db != base || e.unverified {
+		t.Fatal("failed delta lost the completed base verification")
+	}
+	mem.SetPlan(nil)
+	if err := n.syncFollower(bg, e, ref); err != nil {
+		t.Fatal(err)
+	}
+	if _, valid := e.validAge(); !valid || e.h.Sequence != 2 || n.Stats().CatchUps != 1 {
+		t.Fatal("did not catch up on retry")
+	}
+}
