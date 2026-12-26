@@ -13,6 +13,7 @@ import (
 	"io"
 	"math/bits"
 	"os"
+	"reflect"
 
 	"github.com/OrdalieTech/big-garden/internal/head"
 	"github.com/superfly/ltx"
@@ -56,7 +57,7 @@ func RestoreChecked(ctx context.Context, drv *Driver, path string, maxPages uint
 // error deletes path. open returns the stream for ref (which may wrap
 // ErrCorrupt on authentication failure or return a storage error).
 func RestoreStream(ctx context.Context, drv *Driver, path string, maxPages uint32, h *head.Head,
-	openObj func(head.Ref) (io.ReadCloser, error)) (d *DB, pages []uint32, err error) {
+	grow func(uint32) error, openObj func(head.Ref) (io.ReadCloser, error)) (d *DB, pages []uint32, err error) {
 	refs := append([]head.Ref{h.Snapshot}, h.Deltas...)
 	if h.Tail != nil {
 		refs = append(refs, h.Tail.Ref())
@@ -76,7 +77,7 @@ func RestoreStream(ctx context.Context, drv *Driver, path string, maxPages uint3
 		if err != nil {
 			break
 		}
-		img, pages[i], err = applyStream(ctx, f, img, ref, rc)
+		img, pages[i], err = applyStream(ctx, f, img, ref, rc, grow)
 		cerr := rc.Close()
 		if err == nil {
 			err = cerr
@@ -209,17 +210,21 @@ func (d *DB) Verify(ctx context.Context, h *head.Head, pace *ChecksumPace) error
 }
 
 // CheckObjects verifies each object's length, SHA-256 and LTX frame bounds
-// against its reference without touching any database file.
-func CheckObjects(refs []head.Ref, objs []io.ReaderAt) error {
+// against its reference without touching any database file. Return the
+// largest intermediate commit so staging also covers growth before a shrink.
+func CheckObjects(refs []head.Ref, objs []io.ReaderAt) (uint32, error) {
 	if len(refs) != len(objs) {
-		return errors.New("engine: object count differs from refs")
+		return 0, errors.New("engine: object count differs from refs")
 	}
+	var peak uint32
 	for i, ref := range refs {
-		if err := checkObject(objs[i], ref); err != nil {
-			return err
+		dec, err := openObject(objs[i], ref)
+		if err != nil {
+			return 0, err
 		}
+		peak = max(peak, dec.Header().Commit)
 	}
-	return nil
+	return peak, nil
 }
 
 // CatchUp applies the delta suffix refs/objs directly onto d's already-verified
@@ -229,14 +234,8 @@ func (d *DB) CatchUp(ctx context.Context, maxPages uint32, h *head.Head, refs []
 	if len(refs) == 0 || len(refs) != len(objs) || h.PageCount > maxPages {
 		return nil, errors.New("engine: invalid catch-up objects or page limit")
 	}
-	path := d.path
-	if err := d.close(); err != nil {
-		removeFiles(path)
-		return nil, err
-	}
-	f, err := os.OpenFile(path, os.O_RDWR|NoFollow, 0o600)
+	f, err := d.retire()
 	if err != nil {
-		removeFiles(path)
 		return nil, err
 	}
 	reopened, pages, err := d.finishCatchUp(ctx, f, maxPages, h, refs, objs, nil)
@@ -247,13 +246,96 @@ func (d *DB) CatchUp(ctx context.Context, maxPages uint32, h *head.Head, refs []
 	return pages, nil
 }
 
-// CatchUpCopy stages a copy of d's settled read-only file at stagePath and
-// applies the delta suffix refs/objs onto the copy without closing or mutating
-// d, so concurrent ReadConcurrent callers on d stay unblocked. On any error
-// stagePath is removed and d remains intact.
-func (d *DB) CatchUpCopy(ctx context.Context, stagePath string, maxPages uint32, h *head.Head, refs []head.Ref, objs []io.ReaderAt) (*DB, []uint32, error) {
+// retire transfers the verified image from SQLite to an exclusive writer.
+func (d *DB) retire() (*os.File, error) {
+	if err := d.close(); err != nil {
+		return nil, errors.Join(err, removeFiles(d.path))
+	}
+	f, err := os.OpenFile(d.path, os.O_RDWR|NoFollow, 0o600)
+	if err != nil {
+		err = errors.Join(err, removeFiles(d.path))
+	}
+	return f, err
+}
+
+// Mirror is a second open copy of a verified resident image. It has no
+// SQLite connections and can only be used as staging for that image.
+type Mirror struct {
+	file  *os.File
+	Image Image
+	Info  os.FileInfo
+}
+
+func (s *Mirror) Discard() error {
+	s.file.Close()
+	return removeFiles(s.file.Name())
+}
+
+// The handle stays open throughout, under the same host trust boundary as
+// the resident DB. Reject detected replacement, mutation or journal files.
+func (s *Mirror) Intact() bool {
+	f, err := s.file.Stat()
+	if err != nil || f.Size() != s.Info.Size() || !f.ModTime().Equal(s.Info.ModTime()) || !reflect.DeepEqual(f.Sys(), s.Info.Sys()) {
+		return false
+	}
+	path := s.file.Name()
+	st, err := os.Lstat(path)
+	if err != nil || !st.Mode().IsRegular() || !os.SameFile(f, st) {
+		return false
+	}
+	for _, suffix := range []string{"-wal", "-shm", ".warm.json"} {
+		if _, err := os.Lstat(path + suffix); !os.IsNotExist(err) {
+			return false
+		}
+	}
+	return true
+}
+
+// Mirror replays one already checked suffix on a retired resident.
+// The open file must be discarded or consumed by CatchUpCopy.
+func (d *DB) Mirror(ctx context.Context, h *head.Head, refs []head.Ref, objs []io.ReaderAt) (*Mirror, error) {
+	if len(refs) != 1 || len(objs) != 1 {
+		return nil, errors.New("engine: expected one verified delta")
+	}
+	f, err := d.retire()
+	if err != nil {
+		return nil, err
+	}
+	m := &Mirror{file: f}
+	if m.Image, _, err = d.applySuffix(ctx, f, h, refs, objs); err == nil {
+		if m.Info, err = f.Stat(); err == nil && m.Info.Size() != int64(m.Image.PageCount)*pageSize {
+			err = ErrCorrupt
+		}
+	}
+	if err != nil {
+		m.Discard()
+		return nil, err
+	}
+	return m, nil
+}
+
+// CatchUpCopy stages from an open mirror of d or copies its settled file
+// to stagePath. Both leave d intact for concurrent ReadConcurrent calls.
+// On failure the stage is discarded.
+func (d *DB) CatchUpCopy(ctx context.Context, stagePath string, mirror *Mirror, maxPages uint32, h *head.Head, refs []head.Ref, objs []io.ReaderAt) (*DB, []uint32, error) {
 	if len(refs) == 0 || len(refs) != len(objs) || h.PageCount > maxPages {
-		return nil, nil, errors.New("engine: invalid catch-up objects or page limit")
+		err := errors.New("engine: invalid catch-up objects or page limit")
+		if mirror != nil {
+			err = errors.Join(err, mirror.Discard())
+		}
+		return nil, nil, err
+	}
+	if mirror != nil {
+		if mirror.Image == d.pub && mirror.Intact() {
+			db, pages, err := d.finishCatchUp(ctx, mirror.file, maxPages, h, refs, objs, nil)
+			if _, held := errors.AsType[*Residue](err); err == nil || held || ctx.Err() != nil {
+				return db, pages, err
+			}
+			// A damaged mirror is expendable. Try the verified resident
+			// under the same reservation before falling back to recovery.
+		} else if err := mirror.Discard(); err != nil {
+			return nil, nil, err
+		}
 	}
 	src, err := os.OpenFile(d.path, os.O_RDONLY|NoFollow, 0)
 	if err != nil {
@@ -269,30 +351,36 @@ func (d *DB) CatchUpCopy(ctx context.Context, stagePath string, maxPages uint32,
 	return d.finishCatchUp(ctx, dst, maxPages, h, refs, objs, err)
 }
 
+func (d *DB) applySuffix(ctx context.Context, dst *os.File, h *head.Head, refs []head.Ref, objs []io.ReaderAt) (Image, []uint32, error) {
+	img := d.pub
+	pages := make([]uint32, len(refs))
+	for i, ref := range refs {
+		var err error
+		if img, pages[i], err = apply(ctx, dst, img, ref, objs[i], i == 0); err != nil {
+			return Image{}, nil, err
+		}
+	}
+	if img != (Image{h.Sequence, h.PageCount, h.DatabaseChecksum}) {
+		return Image{}, nil, fmt.Errorf("%w: caught-up image %+v differs from the head", ErrCorrupt, img)
+	}
+	return img, pages, nil
+}
+
 // The in-place and staged paths admit exactly the same images. Finish the
 // copy, if any, before changing a page. Always close the file on failure.
 func (d *DB) finishCatchUp(ctx context.Context, dst *os.File, maxPages uint32, h *head.Head, refs []head.Ref, objs []io.ReaderAt, err error) (*DB, []uint32, error) {
 	stagePath := dst.Name()
-	img := d.pub
-	pages := make([]uint32, len(refs))
+	var img Image
+	var pages []uint32
 	if err == nil {
-		for i, ref := range refs {
-			if img, pages[i], err = apply(ctx, dst, img, ref, objs[i], i == 0); err != nil {
-				break
-			}
-		}
-	}
-	if err == nil && (img != Image{h.Sequence, h.PageCount, h.DatabaseChecksum}) {
-		err = fmt.Errorf("%w: caught-up image %+v differs from the head", ErrCorrupt, img)
+		img, pages, err = d.applySuffix(ctx, dst, h, refs, objs)
 	}
 	if err = errors.Join(err, dst.Close()); err != nil {
-		removeFiles(stagePath)
-		return nil, nil, err
+		return nil, nil, errors.Join(err, removeFiles(stagePath))
 	}
 	reopened, err := open(ctx, d.drv, stagePath, maxPages)
 	if err != nil {
-		removeFiles(stagePath)
-		return nil, nil, err
+		return nil, nil, errors.Join(err, removeFiles(stagePath))
 	}
 	m, err := reopened.Meta()
 	if err == nil && (m.Namespace != h.Namespace || m.Key != h.Key || m.Incarnation != h.Incarnation ||
@@ -300,8 +388,7 @@ func (d *DB) finishCatchUp(ctx context.Context, dst *os.File, maxPages uint32, h
 		err = fmt.Errorf("%w: _state_meta does not match the head after catch-up", ErrCorrupt)
 	}
 	if err != nil {
-		reopened.Discard()
-		return nil, nil, err
+		return nil, nil, errors.Join(err, reopened.Discard())
 	}
 	reopened.pub = img
 	return reopened, pages, nil
@@ -397,7 +484,7 @@ func apply(ctx context.Context, f *os.File, img Image, ref head.Ref, r io.Reader
 	return applyDecoder(ctx, f, img, ref, dec, overlay)
 }
 
-func applyStream(ctx context.Context, f *os.File, img Image, ref head.Ref, r io.Reader) (Image, uint32, error) {
+func applyStream(ctx context.Context, f *os.File, img Image, ref head.Ref, r io.Reader, grow func(uint32) error) (Image, uint32, error) {
 	if ref.Bytes > head.MaxObjectBytes {
 		return img, 0, fmt.Errorf("%w: object of %d bytes", ErrCorrupt, ref.Bytes)
 	}
@@ -411,6 +498,13 @@ func applyStream(ctx context.Context, f *os.File, img Image, ref head.Ref, r io.
 		uint64(hd.MinTXID) != ref.MinSequence || uint64(hd.MaxTXID) != ref.MaxSequence ||
 		head.Checksum(hd.PreApplyChecksum) != ref.PreChecksum {
 		return img, 0, fmt.Errorf("%w: LTX header %+v does not match its reference", ErrCorrupt, hd)
+	}
+	// Request space for growth before writing even the first frame.
+	// An intermediate link can be larger than the published head.
+	if grow != nil {
+		if err := grow(dec.Header().Commit); err != nil {
+			return img, 0, err
+		}
 	}
 	next, carried, err := applyDecoder(ctx, f, img, ref, dec, false)
 	if err != nil {

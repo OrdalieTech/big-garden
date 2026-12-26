@@ -598,7 +598,7 @@ func TestTempPrepareAndCatchUp(t *testing.T) {
 	f.publish(t, false)
 	deltaRef := f.head.Deltas[len(f.head.Deltas)-1]
 	deltaObj := f.objs[len(f.objs)-1]
-	if err := CheckObjects([]head.Ref{deltaRef}, readers([][]byte{deltaObj})); err != nil {
+	if _, err := CheckObjects([]head.Ref{deltaRef}, readers([][]byte{deltaObj})); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := r.CatchUp(bg, 4000, &f.head, []head.Ref{deltaRef}, readers([][]byte{deltaObj})); err != nil {

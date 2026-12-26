@@ -33,7 +33,7 @@ func TestCatchUpCopyFileSpool(t *testing.T) {
 	}
 	path := filepath.Join(f.dir, "staged")
 	stage := func(ctx context.Context) (*DB, []uint32, error) {
-		return live.CatchUpCopy(ctx, path, 1000, &f.head, f.head.Deltas, []io.ReaderAt{spool})
+		return live.CatchUpCopy(ctx, path, nil, 1000, &f.head, f.head.Deltas, []io.ReaderAt{spool})
 	}
 	canceled, cancel := context.WithCancel(bg)
 	cancel()
@@ -79,7 +79,7 @@ func TestRestoreStreamBatches(t *testing.T) {
 		}
 		return io.NopCloser(iotest.OneByteReader(bytes.NewReader(b))), nil
 	}
-	d, pages, err := RestoreStream(bg, plain, path, 1000, &f.head, open)
+	d, pages, err := RestoreStream(bg, plain, path, 1000, &f.head, nil, open)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -121,7 +121,7 @@ func TestRestoreStreamRejects(t *testing.T) {
 		{"frame read error", io.MultiReader(bytes.NewReader(b[:ltx.HeaderSize+2]), iotest.ErrReader(dropped)), dropped},
 	} {
 		path := filepath.Join(f.dir, "restored")
-		_, _, err := RestoreStream(bg, plain, path, 1000, &f.head, func(head.Ref) (io.ReadCloser, error) {
+		_, _, err := RestoreStream(bg, plain, path, 1000, &f.head, nil, func(head.Ref) (io.ReadCloser, error) {
 			return io.NopCloser(tc.input), nil
 		})
 		if !errors.Is(err, tc.want) {
@@ -246,5 +246,43 @@ func TestRestoreOpensWithoutWriting(t *testing.T) {
 	o, err := d.Snapshot(io.Discard)
 	if err != nil || o.Ref.PostChecksum != f.head.DatabaseChecksum || o.Ref.MaxSequence != f.head.Sequence || o.PageCount != f.head.PageCount {
 		t.Fatalf("snapshot after restore %+v %v, head %+v", o, err, f.head)
+	}
+}
+
+func TestCatchUpCopyRecoversBadMirror(t *testing.T) {
+	f := newFixture(t, 1000)
+	f.mutate(t, "CREATE TABLE t(v INTEGER)")
+	f.publish(t, true)
+	retired := f.restore(t)
+	f.mutate(t, "INSERT INTO t VALUES (1)")
+	f.publish(t, false)
+	live := f.restore(t)
+	m, err := retired.Mirror(bg, &f.head, f.head.Deltas, readers(f.objs[1:]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Discard()
+	// Simulate damage that evaded the cheap identity checks. Replay still
+	// has to verify replaced pages and retry against the untouched live DB.
+	if _, err := m.file.WriteAt([]byte("X"), 0); err != nil {
+		t.Fatal(err)
+	}
+	m.Info, err = m.file.Stat()
+	if err != nil || !m.Intact() {
+		t.Fatalf("test mirror unavailable: %v", err)
+	}
+	f.mutate(t, "UPDATE t SET v=2")
+	f.publish(t, false)
+	stage := filepath.Join(f.dir, "stage")
+	next, _, err := live.CatchUpCopy(bg, stage, m, 1000, &f.head, f.head.Deltas[1:], readers(f.objs[2:]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer next.Discard()
+	if next.Path() != stage || next.Published().Checksum != f.head.DatabaseChecksum {
+		t.Fatal("did not recover from the intact resident")
+	}
+	if _, err := os.Stat(m.file.Name()); !os.IsNotExist(err) {
+		t.Fatalf("bad copy remained: %v", err)
 	}
 }

@@ -591,16 +591,32 @@ func (n *Node) restoreNew(ctx context.Context, e *entity, h *head.Head, etag str
 			return nil, nil, "", time.Time{}, nil, err
 		}
 	}
-	defer n.unreserveFor(e, need)
+	defer func() { n.unreserveFor(e, need) }()
+	// Peers can publish a grow/shrink chain or replace the head during
+	// restore. Charge only actual growth, before applying that link.
+	grow := func(pages uint32) error {
+		total := int64(pages)*head.PageSize + 1<<20
+		if total <= need {
+			return nil
+		}
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		if !n.reclaim(nil, total-need, false) {
+			return newError(CodeCapacity, "insufficient cache for intermediate recovery image", nil)
+		}
+		n.reserved += total - need
+		need = total
+		return nil
+	}
 	if tryWarm {
-		if db, pages, err := n.warmRestore(ctx, e, h, forRead); db != nil || err != nil {
+		if db, pages, err := n.warmRestore(ctx, e, h, forRead, grow); db != nil || err != nil {
 			return db, h, etag, time.Time{}, pages, err
 		}
 	}
 	var issued time.Time
 	for {
 		path := filepath.Join(n.dir, head.NewID().String()+".db")
-		db, pages, err := engine.RestoreStream(ctx, n.drv, path, n.maxPages(), h, func(r head.Ref) (io.ReadCloser, error) {
+		db, pages, err := engine.RestoreStream(ctx, n.drv, path, n.maxPages(), h, grow, func(r head.Ref) (io.ReadCloser, error) {
 			if h.Tail != nil && r == h.Tail.Ref() {
 				return io.NopCloser(bytes.NewReader(h.Tail.Data)), nil
 			}
@@ -610,6 +626,17 @@ func (n *Node) restoreNew(ctx context.Context, e *entity, h *head.Head, etag str
 			}
 			return &countedStream{rc: body, key: r.Key, downloaded: &n.counters.activationBytes}, nil
 		})
+		if err != nil {
+			if _, held := errors.AsType[*engine.Residue](err); held {
+				n.mu.Lock()
+				n.chargeCleanup(err, need)
+				n.mu.Unlock()
+				return nil, nil, "", time.Time{}, nil, engineError(err)
+			}
+			if capacity, ok := errors.AsType[*Error](err); ok && capacity.Code == CodeCapacity {
+				return nil, nil, "", time.Time{}, nil, capacity
+			}
+		}
 		if err != nil && miss(err) { // collection race, or a missing or corrupt object
 			issued = time.Now()
 			obj, gerr := n.st.Get(ctx, head.HeadKey(e.key), etag, head.MaxHeadBytes)
@@ -688,6 +715,8 @@ func (n *Node) fetchLink(ctx context.Context, r head.Ref, dst *spool, downloaded
 	return nil
 }
 
+var errNoSpoolRoom = errors.New("insufficient cache space for recovery spools")
+
 // objects GETs the links refs of h, four at a time, each streamed into a
 // spool (D34) and checked for its length and SHA-256. h's tail, if refs ends with it, is read from h.
 // err is the first failure, a store error before NotFound or corruption;
@@ -705,7 +734,15 @@ func (n *Node) objects(ctx context.Context, refs []head.Ref, h *head.Head, downl
 			staged += int64(r.Bytes)
 		}
 	}
-	n.staging.Add(staged)
+	if staged > 0 {
+		n.mu.Lock()
+		if !n.reclaim(nil, staged, false) {
+			n.mu.Unlock()
+			return nil, func() {}, errNoSpoolRoom
+		}
+		n.staging.Add(staged)
+		n.mu.Unlock()
+	}
 	objs, errs, spools := make([]io.ReaderAt, len(refs), len(refs)+1), make([]error, len(refs)), make([]*spool, len(refs))
 	done = func() {
 		for _, s := range spools {
@@ -762,7 +799,7 @@ func (w *warmFile) replayPages(refs []head.Ref) []uint32 {
 // unchanged file only passes the checksum gate of a cold restore; one behind
 // h gets the links after it, the first overlaid. A nil DB without an error
 // means activate cold.
-func (n *Node) warmRestore(ctx context.Context, e *entity, h *head.Head, forRead bool) (*engine.DB, []uint32, error) {
+func (n *Node) warmRestore(ctx context.Context, e *entity, h *head.Head, forRead bool, grow func(uint32) error) (*engine.DB, []uint32, error) {
 	path := filepath.Join(n.dir, head.NewID().String()+".db")
 	w, indexed := n.claimWarm(e.key, path)
 	if !indexed {
@@ -784,13 +821,22 @@ func (n *Node) warmRestore(ctx context.Context, e *entity, h *head.Head, forRead
 	if (pages != nil || forRead) && i > 0 && w.Image.Sequence <= h.Sequence {
 		objs, done, err := n.objects(ctx, refs[i:], h, &n.counters.activationBytes, true)
 		defer done()
-		failpoint("warm.apply.mid")   // the kill lands inside Restore's overlay
-		if err != nil && !miss(err) { // the store, not the file: keep it for the next attempt
+		failpoint("warm.apply.mid")                            // the kill lands inside Restore's overlay
+		if err != nil && err != errNoSpoolRoom && !miss(err) { // the store, not the file: keep it for the next attempt
 			n.unclaimWarm(e.key, path, w)
 			if _, local := errors.AsType[*os.PathError](err); local { // cold restore needs no spool
 				return nil, nil, nil
 			}
 			return nil, nil, storeError(err)
+		}
+		if err == nil && len(objs) > 1 {
+			var peak uint32
+			if peak, err = engine.CheckObjects(refs[i:], objs); err == nil {
+				if err = grow(peak); err != nil {
+					n.unclaimWarm(e.key, path, w)
+					return nil, nil, err
+				}
+			}
 		}
 		if err == nil {
 			db, p, err := engine.Restore(ctx, n.drv, path, n.maxPages(), h, objs, &w.Image)

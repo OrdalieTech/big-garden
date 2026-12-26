@@ -1,0 +1,592 @@
+package garden
+
+import (
+	"errors"
+	"fmt"
+	"math/rand"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"testing"
+	"time"
+)
+
+// Run the actual background catch-up synchronously to observe the two files
+// without timing assumptions. Keep the owner and reader on separate Nodes.
+func repeatedReader(t *testing.T, size int, reuse bool) (*Node, *Node, Ref) {
+	return readerWithStop(t, size, reuse, nil)
+}
+
+func readerWithStop(t *testing.T, size int, reuse bool, stop <-chan struct{}) (*Node, *Node, Ref) {
+	t.Helper()
+	mem := newStore(t)
+	limits := func(l *Limits) {
+		l.EntityBytes = int64(size+4) << 20
+		l.CacheBytes = 4 * l.EntityBytes
+		l.Recoveries = 1
+		l.CommitTimeout = 15 * time.Second
+		l.IdleTimeout = time.Hour // keep the resident live past the staging TTL
+	}
+	writer := testNode(t, mem, "writer", limits)
+	cfg := writer.cfg
+	cfg.NodeID, cfg.CacheDir, cfg.CatchUpCopyStop = "reader", t.TempDir(), stop
+	if reuse {
+		cfg.CatchUpCopyMinBytes = 1
+	}
+	reader, err := open(bg, cfg, mem)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { reader.Close(bg) })
+	ref := paddedRef(t, writer, size)
+	if readAll(t, reader, ref)["n"] != "0" {
+		t.Fatal("initial value")
+	}
+	return writer, reader, ref
+}
+
+func advanceReader(t *testing.T, writer, reader *Node, ref Ref, seq int) string {
+	t.Helper()
+	v := fmt.Sprint(seq)
+	if _, err := writer.Update(bg, ref, newReq(t, v, 1), put("n", v)); err != nil {
+		t.Fatal(err)
+	}
+	e, err := reader.enter(bg, ref.Key, nil, nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = reader.syncFollower(bg, e, ref); err != nil {
+		reader.leave(e)
+		t.Fatal(err)
+	}
+	path := e.db.Path()
+	reader.leave(e)
+	if got := readAll(t, reader, ref)["n"]; got != v {
+		t.Fatalf("got %s, want %s", got, v)
+	}
+	return path
+}
+
+func TestRepeatedFollowerReuse(t *testing.T) {
+	writer, reader, ref := repeatedReader(t, 2, true)
+	e, err := reader.enter(bg, ref.Key, nil, nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	initial := e.db.Path()
+	reader.leave(e)
+	before, err := os.Stat(initial)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second := advanceReader(t, writer, reader, ref, 1)
+	if second == initial {
+		t.Fatal("mutated the reader in place")
+	}
+	third := advanceReader(t, writer, reader, ref, 2)
+	if st := reader.Stats(); st.ReusedCatchUps != 1 || st.CatchUpCopyBytes != before.Size() || st.CacheBytes < 2*before.Size() {
+		t.Fatalf("reused %d, copy %d, cache %d", st.ReusedCatchUps, st.CatchUpCopyBytes, st.CacheBytes)
+	}
+	after, err := os.Stat(third)
+	if err != nil || !os.SameFile(before, after) {
+		t.Fatalf("expected the original image as stage, got %s after %s: %v", third, initial, err)
+	}
+	if _, err = os.Stat(second + ".warm.json"); !os.IsNotExist(err) {
+		t.Fatalf("retired image kept its crash hint: %v", err)
+	}
+}
+
+func TestReuseDropsAndRevalidates(t *testing.T) {
+	for _, tc := range []string{"off", "minimum", "discard", "other activation", "changed", "timestamp", "replaced", "evict", "tight", "sidecar", "close"} {
+		t.Run(tc, func(t *testing.T) {
+			owner, n, ref := repeatedReader(t, 2, tc != "off")
+			if tc == "minimum" {
+				n.cfg.CatchUpCopyMinBytes = 8 << 20
+			}
+			pin, err := n.enter(bg, ref.Key, nil, nil, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			old := pin.db.Path()
+			n.leave(pin)
+			current := advanceReader(t, owner, n, ref, 1)
+			n.mu.Lock()
+			slot := n.spare
+			assigned := n.reserved
+			n.mu.Unlock()
+			if tc == "off" || tc == "minimum" {
+				if slot != nil || assigned != 0 {
+					t.Fatal("extra storage without opt-in")
+				}
+				return
+			}
+			if slot == nil {
+				t.Fatal("no secondary image")
+			}
+			if old == current || assigned != slot.stage.Info.Size() || n.Stats().CacheBytes < 2*assigned {
+				t.Fatalf("unaccounted storage: %d bytes", assigned)
+			}
+			switch tc {
+			case "discard":
+				n.stopCatchUpCopy()
+				n.stopCatchUpCopy()
+			case "other activation":
+				n.trimCache(nil, n.cfg.Limits.CacheBytes-n.Stats().CacheBytes+1)
+			case "replaced":
+				if err := os.Rename(old, old+".moved"); err != nil {
+					t.Skipf("cannot move an open file: %v", err)
+				}
+				if err := os.WriteFile(old, []byte("replacement"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				if advanceReader(t, owner, n, ref, 2) == old {
+					t.Fatal("accepted replacement file")
+				}
+				n.stopCatchUpCopy()
+			case "changed", "timestamp":
+				f, err := os.OpenFile(old, os.O_RDWR, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err = f.WriteAt([]byte{77, 78}, 1<<20); err != nil {
+					t.Fatal(err)
+				}
+				f.Close()
+				stamp := time.Unix(100, 0)
+				if tc == "timestamp" {
+					if runtime.GOOS != "linux" {
+						t.Skip("change time test on Linux")
+					}
+					stamp = slot.stage.Info.ModTime()
+				}
+				if err = os.Chtimes(old, stamp, stamp); err != nil {
+					t.Fatal(err)
+				}
+				if advanceReader(t, owner, n, ref, 2) == old {
+					t.Fatal("reused a modified copy")
+				}
+				n.stopCatchUpCopy()
+			case "evict":
+				// Pin the entity independently so leave cannot forget it.
+				pin, err = n.entity(ref.Key)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer n.drop(pin)
+				if err := n.Evict(bg, ref); err != nil {
+					t.Fatal(err)
+				}
+			case "tight":
+				n.mu.Lock()
+				n.cfg.Limits.CacheBytes = slot.live.Bytes() + 1<<19
+				n.mu.Unlock()
+				if advanceReader(t, owner, n, ref, 2) != current {
+					t.Fatal("tight cache missed the in-place fallback")
+				}
+			case "sidecar":
+				// A mirror has no SQLite connection and cannot have a journal.
+				if err := os.WriteFile(old+"-wal", []byte("not empty"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				if advanceReader(t, owner, n, ref, 2) == old {
+					t.Fatal("admitted a file with a journal")
+				}
+				n.stopCatchUpCopy()
+			case "close":
+				if err := n.Close(bg); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := os.Stat(old); !os.IsNotExist(err) {
+				t.Fatalf("copy remains: %v", err)
+			}
+			n.mu.Lock()
+			leak := n.spare != nil || n.reserved != 0
+			n.mu.Unlock()
+			if leak {
+				t.Fatal("reservation leak")
+			}
+			if tc != "close" && tc != "tight" && readAll(t, n, ref)["n"] == "" {
+				t.Fatal("lost published data")
+			}
+		})
+	}
+}
+
+// Hold a real snapshot across the second staged update. Reuse must
+// neither overwrite it nor promote the new image before the reader drains.
+func TestReuseDrainsReaders(t *testing.T) {
+	owner, n, ref := repeatedReader(t, 2, true)
+	advanceReader(t, owner, n, ref, 1)
+	pin, err := n.entity(ref.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer n.drop(pin)
+	entered, release := make(chan struct{}), make(chan struct{})
+	result := make(chan error, 1)
+	go func() {
+		_, err := n.ReadStale(bg, ref, 1, time.Hour, func(v *View) ([]byte, error) {
+			close(entered)
+			<-release
+			var got string
+			if err := v.QueryRow(bg, "SELECT v FROM kv WHERE k='n'", nil, &got); err != nil {
+				return nil, err
+			}
+			if got != "1" {
+				return nil, fmt.Errorf("read %q while pinned, want 1", got)
+			}
+			return nil, nil
+		})
+		result <- err
+	}()
+	select {
+	case <-entered:
+	case err := <-result:
+		t.Fatalf("snapshot: %v", err)
+	case <-time.After(5 * time.Second):
+		close(release)
+		t.Fatal("reader failed to enter")
+	}
+	if _, err := owner.Update(bg, ref, newReq(t, "two", 1), put("n", "2")); err != nil {
+		close(release)
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		e, err := n.enter(bg, ref.Key, nil, nil, true)
+		if err == nil {
+			err = n.syncFollower(bg, e, ref)
+			n.leave(e)
+		}
+		done <- err
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		pin.rw.mu.Lock()
+		waiting := pin.rw.wWait > 0
+		pin.rw.mu.Unlock()
+		if waiting {
+			break
+		}
+		if time.Now().After(deadline) {
+			close(release)
+			t.Fatal("did not stage update while reader active")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	// A handoff request concurrent with the swap must cancel retention.
+	n.stopCatchUpCopy()
+	close(release)
+	if err := <-result; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if got := n.Stats().ReusedCatchUps; got != 1 {
+		t.Fatalf("expected second update to reuse the spare, got %d", got)
+	}
+	if got := readAll(t, n, ref)["n"]; got != "2" {
+		t.Fatalf("got %q after swap", got)
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.spare != nil || n.reserved != 0 {
+		t.Fatal("spare reappeared during handoff")
+	}
+}
+
+// Between follower checks an owner can grow the file and shrink it again.
+// Space for the final file alone must not trigger a staged apply.
+func TestReuseReservesPeak(t *testing.T) {
+	w, n, ref := repeatedReader(t, 2, true)
+	current := advanceReader(t, w, n, ref, 1)
+	base := n.Stats().CacheBytes
+	n.cfg.Limits.CacheBytes = base + (1 << 20) + (16 << 10)
+	payload := make([]byte, 524288)
+	rand.New(rand.NewSource(42)).Read(payload) // force an object beyond the inline tail
+	for i, q := range []string{"INSERT INTO padding(rowid,value) VALUES(100,?)", "DELETE FROM padding WHERE rowid=100"} {
+		if _, err := w.Update(bg, ref, newReq(t, fmt.Sprint("change", i), 1), func(tx *Tx) ([]byte, error) {
+			var args []any
+			if i == 0 {
+				args = []any{payload}
+			}
+			_, err := tx.Exec(bg, q, args...)
+			return nil, err
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The final image would still fit. Pin the rest of the cache so
+	// neither a copy nor even in-place growth is safe.
+	available := n.cfg.Limits.CacheBytes
+	n.cfg.Limits.CacheBytes = base - n.Stats().CatchUpCopyBytes + (16 << 10)
+	e, err := n.enter(bg, ref.Key, nil, nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = n.syncFollower(bg, e, ref)
+	st := n.Stats()
+	same := e.db != nil && e.db.Path() == current
+	n.leave(e)
+	if ce, ok := errors.AsType[*Error](err); !ok || ce.Code != CodeCapacity || !same || st.CacheBytes > n.cfg.Limits.CacheBytes || st.StagingBytes != 0 {
+		t.Fatalf("in-place growth should fail before touching resident: %v, resident=%v, %+v", err, same, st)
+	}
+	n.cfg.Limits.CacheBytes = available
+	if got := advanceReader(t, w, n, ref, 2); got != current {
+		t.Fatal("staged a suffix without space for the intermediate image")
+	}
+	if st := n.Stats(); st.CatchUpCopyBytes != 0 || st.ReusedCatchUps != 0 || st.CacheBytes >= base {
+		t.Fatalf("unreleased storage %+v", st)
+	}
+}
+
+func TestReuseFailedCleanupStaysCharged(t *testing.T) {
+	stop := make(chan struct{})
+	w, n, ref := readerWithStop(t, 2, true, stop)
+	advanceReader(t, w, n, ref, 1)
+	slot := n.spare
+	if slot == nil {
+		t.Fatal("no mirror")
+	}
+	path := n.dir + string(os.PathSeparator) + slot.stage.Info.Name()
+	// Replace the path with a non-empty directory, so unlink fails even
+	// when the process has permission to remove any regular file.
+	if err := os.Rename(path, path+".moved"); err != nil {
+		t.Skip(err)
+	}
+	if err := os.Mkdir(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path+"/block", nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	close(stop)
+	end := time.Now().Add(2 * time.Second)
+	for {
+		n.mu.Lock()
+		stopped := n.copyStopped
+		n.mu.Unlock()
+		if stopped {
+			break
+		}
+		if time.Now().After(end) {
+			t.Fatal("stop not consumed")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if n.Stats().CatchUpCopyBytes != slot.stage.Info.Size() {
+		t.Fatal("credited unreleased disk space")
+	}
+	for _, p := range []string{path + "/block", path, path + ".moved"} {
+		if err := os.Remove(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for n.Stats().CatchUpCopyBytes != 0 {
+		if time.Now().After(end) {
+			t.Fatal("cleanup not retried")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestReuseStop(t *testing.T) {
+	stop := make(chan struct{})
+	w, r, ref := readerWithStop(t, 2, true, stop)
+	advanceReader(t, w, r, ref, 1)
+	if r.Stats().CatchUpCopyBytes == 0 {
+		t.Fatal("no mirror")
+	}
+	close(stop)
+	end := time.Now().Add(2 * time.Second)
+	for r.Stats().CatchUpCopyBytes != 0 {
+		if time.Now().After(end) {
+			t.Fatal("copy still held")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	advanceReader(t, w, r, ref, 2)
+	if st := r.Stats(); st.CatchUpCopyBytes != 0 || st.ReusedCatchUps != 0 {
+		t.Fatalf("mirror enabled after stop: %+v", st)
+	}
+}
+
+func TestReuseIdle(t *testing.T) {
+	w, r, ref := repeatedReader(t, 2, true)
+	advanceReader(t, w, r, ref, 1)
+	r.mu.Lock()
+	deadline := r.spare.until
+	r.mu.Unlock()
+	r.sweepIdle(deadline.Add(-time.Millisecond))
+	if r.Stats().CatchUpCopyBytes == 0 {
+		t.Fatal("dropped active spare")
+	}
+	r.sweepIdle(deadline)
+	if r.Stats().CatchUpCopyBytes != 0 || readAll(t, r, ref)["n"] != "1" {
+		t.Fatal("idle cleanup affected the live image")
+	}
+}
+
+// A failed discard after the spare transfers to a staged apply must not
+// free the reservation. Test with an undeletable SQLite side file.
+func TestReuseChargedAfterTransfer(t *testing.T) {
+	w, n, ref := repeatedReader(t, 2, true)
+	advanceReader(t, w, n, ref, 1)
+	slot := n.spare
+	if slot == nil {
+		t.Fatal("no mirror")
+	}
+	size := slot.stage.Info.Size()
+	need := size + 1<<20
+	live := n.Stats().CacheBytes - size
+	stage, ok := n.reserveHeadroom(slot.live, need)
+	if !ok || stage != slot.stage {
+		t.Fatal("spare not consumed")
+	}
+	wal := n.dir + string(os.PathSeparator) + stage.Info.Name() + "-wal"
+	if err := os.Mkdir(wal, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(wal+"/block", nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	n.releaseHeadroom(need, stage.Discard())
+	for range 2 {
+		if st := n.Stats(); st.CacheBytes != live+need || st.CatchUpCopyBytes != 0 {
+			t.Fatalf("uncredited storage lost %+v", st)
+		}
+		n.sweepIdle(time.Now())
+	}
+	if err := os.Remove(wal + "/block"); err != nil {
+		t.Fatal(err)
+	}
+	n.sweepIdle(time.Now())
+	if got := n.Stats().CacheBytes; got != live {
+		t.Fatalf("storage %d, want %d", got, live)
+	}
+	if _, err := os.Stat(wal); !os.IsNotExist(err) {
+		t.Fatalf("residual path %v", err)
+	}
+	advanceReader(t, w, n, ref, 2)
+}
+
+// A multi-link suffix can exceed remaining spool room even when its
+// final image fits. The streamed fallback needs the same growth guard.
+func TestReuseStreamPeak(t *testing.T) {
+	w, n, ref := repeatedReader(t, 2, false)
+	advanceReader(t, w, n, ref, 1)
+	base := n.Stats().CacheBytes
+	n.cfg.Limits.CacheBytes = base + (1 << 20) + (32 << 10)
+	payload := make([]byte, 1536<<10)
+	rand.New(rand.NewSource(19)).Read(payload)
+	for i, q := range []string{"INSERT INTO padding(rowid,value) VALUES(100,?),(101,?),(102,?)", "DELETE FROM padding WHERE rowid>=100"} {
+		if _, err := w.Update(bg, ref, newReq(t, fmt.Sprint("change", i), 1), func(tx *Tx) ([]byte, error) {
+			var args []any
+			if i == 0 {
+				args = []any{payload[:512<<10], payload[512<<10 : 1024<<10], payload[1024<<10:]}
+			}
+			_, err := tx.Exec(bg, q, args...)
+			return nil, err
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e, err := n.enter(bg, ref.Key, nil, nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = n.syncFollower(bg, e, ref)
+	n.leave(e)
+	if ce, ok := errors.AsType[*Error](err); !ok || ce.Code != CodeCapacity {
+		t.Fatalf("expected rejection before intermediate image: %v", err)
+	}
+	if st := n.Stats(); st.CacheBytes > base || st.StagingBytes != 0 {
+		t.Fatalf("storage still charged %+v", st)
+	}
+	n.cfg.Limits.CacheBytes = 16 << 20
+	advanceReader(t, w, n, ref, 2)
+}
+
+func paddedRef(t *testing.T, writer *Node, size int) Ref {
+	t.Helper()
+	ref, _, err := writer.Create(bg, "repeated", newReq(t, "start", 1), func(tx *Tx) ([]byte, error) {
+		if _, err := createKV(tx); err != nil {
+			return nil, err
+		}
+		if _, err := tx.Exec(bg, "CREATE TABLE padding(value BLOB)"); err != nil {
+			return nil, err
+		}
+		for range size * 8 {
+			if _, err := tx.Exec(bg, "INSERT INTO padding VALUES(zeroblob(131072))"); err != nil {
+				return nil, err
+			}
+		}
+		return put("n", "0")(tx)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ref
+}
+
+// Abrupt exit after the second swap must recover only the valid live
+// sidecar. A deliberately broken staging image must never be salvaged.
+func TestMirrorCrash(t *testing.T) {
+	dir := os.Getenv("GARDEN_TEST_MIRROR_CRASH_DIR")
+	child := dir != ""
+	if !child {
+		dir = t.TempDir()
+		exe, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.CommandContext(t.Context(), exe, "-test.run=^TestMirrorCrash$")
+		cmd.Env = append(os.Environ(), "GARDEN_TEST_MIRROR_CRASH_DIR="+dir)
+		out, err := cmd.CombinedOutput()
+		if exit, ok := err.(*exec.ExitError); !ok || exit.ExitCode() != 46 {
+			t.Fatalf("%v %s", err, out)
+		}
+	}
+	open := func(id string) *Node {
+		n, err := Open(bg, Config{LocalDir: filepath.Join(dir, "store"), Prefix: "stage", NodeID: id, CacheDir: filepath.Join(dir, id), Key: testKey(), Limits: Limits{EntityBytes: 8 << 20, CacheBytes: 32 << 20, Recoveries: 1}, CatchUpCopyMinBytes: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	if child {
+		w, r := open("writer"), open("reader")
+		ref := paddedRef(t, w, 2)
+		if readAll(t, r, ref)["n"] != "0" {
+			t.Fatal("initial")
+		}
+		advanceReader(t, w, r, ref, 1)
+		advanceReader(t, w, r, ref, 2)
+		if r.Stats().ReusedCatchUps != 1 || r.spare == nil {
+			t.Fatal("expected second staging generation")
+		}
+		path := filepath.Join(r.dir, r.spare.stage.Info.Name())
+		if _, err := os.Stat(path + ".warm.json"); !os.IsNotExist(err) {
+			t.Fatal("mirror has a sidecar")
+		}
+		if err := os.Truncate(path, 4096); err != nil {
+			t.Fatal(err)
+		}
+		os.Exit(46)
+	}
+	r := open("reader")
+	defer r.Close(bg)
+	route, err := r.Resolve(bg, "repeated")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := readAll(t, r, route.Ref)["n"]; got != "2" {
+		t.Fatalf("after crash %q", got)
+	}
+	if st := r.Stats(); st.WarmHits != 1 || st.ActivationBytes != 0 || st.CatchUpCopyBytes != 0 || st.ReusedCatchUps != 0 {
+		t.Fatalf("not recovered %#v", st)
+	}
+}

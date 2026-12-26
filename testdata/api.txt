@@ -73,6 +73,10 @@ type Config struct {
 	Limits		Limits
 	Logger		*slog.Logger
 
+	CatchUpCopyMinBytes	int64
+
+	CatchUpCopyStop	<-chan struct{}
+
 	Extend	func(*sqlite.Driver) error
 
 	Key	[]byte
@@ -137,6 +141,8 @@ type Stats struct {
 	CollectedBytes, UploadedBytes, DownloadedBytes			uint64
 	ResidentEntities, QueuedRequests, InflightStorage		int64
 	CacheBytes, StagingBytes					int64
+	CatchUpCopyBytes						int64
+	ReusedCatchUps							uint64
 	WarmHits, CatchUps, ActivationBytes, WarmEvictions		uint64
 	StaleHeads							uint64
 	WarmEntities, WarmBytes						int64

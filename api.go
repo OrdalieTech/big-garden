@@ -88,6 +88,16 @@ type Config struct {
 	Limits   Limits
 	Logger   *slog.Logger // nil: no logs; else outcome_unknown and corrupt outcomes, rate-limited
 
+	// CatchUpCopyMinBytes, when positive, allows one expendable open
+	// staging file for repeated sparse follower updates to an image at
+	// least this big. Charged against CacheBytes and evicted before warm
+	// files. The default (zero) retains no staging file.
+	CatchUpCopyMinBytes int64
+	// Closing CatchUpCopyStop asks the Node to drop the optional idle
+	// file and stop retaining copies for the remainder of its lifetime.
+	// Readers and in-flight updates continue normally.
+	CatchUpCopyStop <-chan struct{}
+
 	// Extend, if not nil, is called once by Open with the Node's private
 	// SQLite driver (*sqlite.Driver of modernc.org/sqlite), before any
 	// connection, to register SQL functions and virtual table modules

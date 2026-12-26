@@ -32,24 +32,28 @@ type Node struct {
 	lock *os.File // holds the flock on dir
 	now  func() time.Time
 
-	mu         sync.Mutex
-	entities   map[string]*entity
-	refMu      sync.RWMutex
-	refs       map[string]Ref
-	wmu        sync.Mutex          // the warm tier below; after mu, never before
-	warm       map[string]warmFile // by EntityDir hash (D21)
-	warmUsed   int64               // sum of the warm files' bytes, under wmu
-	warmDir    string
-	reserved   int64 // cache bytes reserved by activations in progress
-	verifyPace engine.ChecksumPace
-	verifyWarm gate          // background checksum scans, independent of cold activation
-	recoveries chan struct{} // one token per activation in progress (Limits.Recoveries)
-	staging    atomic.Int64  // bytes of objects being uploaded (Stats)
-	logged     atomic.Int64  // unix nanos of the last log line (rate limit)
-	closed     bool
-	uploads    map[string]upload      // blob uploads of this Node by full key, under mu (D33)
-	unborn     map[string]spooledBlob // spools of blobs for a Create, under mu
-	chunks     chunkCache
+	mu          sync.Mutex
+	entities    map[string]*entity
+	refMu       sync.RWMutex
+	refs        map[string]Ref
+	wmu         sync.Mutex          // the warm tier below; after mu, never before
+	warm        map[string]warmFile // by EntityDir hash (D21)
+	warmUsed    int64               // sum of the warm files' bytes, under wmu
+	warmDir     string
+	reserved    int64                     // cache bytes reserved by activations and the optional spare
+	spare       *catchUpCopy              // under mu
+	residue     map[*engine.Residue]int64 // reserved until unlink succeeds
+	mirroring   bool                      // one replay at a time for the single spare
+	copyStopped bool                      // no more mirrors after CatchUpCopyStop
+	verifyPace  engine.ChecksumPace
+	verifyWarm  gate          // background checksum scans, independent of cold activation
+	recoveries  chan struct{} // one token per activation in progress (Limits.Recoveries)
+	staging     atomic.Int64  // bytes of objects being uploaded (Stats)
+	logged      atomic.Int64  // unix nanos of the last log line (rate limit)
+	closed      bool
+	uploads     map[string]upload      // blob uploads of this Node by full key, under mu (D33)
+	unborn      map[string]spooledBlob // spools of blobs for a Create, under mu
+	chunks      chunkCache
 
 	done            chan struct{} // closed by Close: stops the sweeper
 	counters        counters
@@ -123,26 +127,46 @@ func open(ctx context.Context, cfg Config, st store.Store) (*Node, error) {
 		return nil, err
 	}
 	n.done = make(chan struct{})
-	go n.sweeper()
+	go n.sweeper(n.cfg.CatchUpCopyStop, n.cfg.CatchUpCopyMinBytes > 0)
 	return n, nil
 }
 
 // sweeper discards the clean caches of entities idle for IdleTimeout.
-func (n *Node) sweeper() {
-	t := time.NewTicker(n.cfg.Limits.IdleTimeout / 2)
+func (n *Node) sweeper(stopCopy <-chan struct{}, copies bool) {
+	interval := n.cfg.Limits.IdleTimeout / 2
+	if copies {
+		interval = min(interval, time.Minute)
+	}
+	t := time.NewTicker(interval)
 	defer t.Stop()
 	for {
 		select {
 		case <-n.done:
 			return
-		case now := <-t.C:
-			n.mu.Lock()
-			n.scan(now.Add(-n.cfg.Limits.IdleTimeout), nil)
-			n.pruneUnborn(now)
-			n.pruneUploads(now)
-			n.mu.Unlock()
+		case <-stopCopy:
+			stopCopy = nil
+			n.stopCatchUpCopy()
+		case <-t.C:
+		}
+		if n.sweepIdle(time.Now()) {
+			t.Reset(min(interval, 250*time.Millisecond))
+		} else {
+			t.Reset(interval)
 		}
 	}
+}
+
+func (n *Node) sweepIdle(now time.Time) (retry bool) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.spare != nil && (n.copyStopped || !now.Before(n.spare.until)) {
+		retry = !n.dropCopy()
+	}
+	n.retryCleanup()
+	n.scan(now.Add(-n.cfg.Limits.IdleTimeout), nil)
+	n.pruneUnborn(now)
+	n.pruneUploads(now)
+	return retry || len(n.residue) != 0
 }
 
 // pruneUploads drops expired completed blob upload entries so abandoned
@@ -246,6 +270,9 @@ func (n *Node) shed(lru *entity) bool {
 		return false
 	}
 	n.park(lru)
+	if n.spare != nil && n.spare.owner == lru {
+		n.dropCopy()
+	}
 	return true
 }
 
@@ -723,6 +750,9 @@ func (n *Node) drop(e *entity) {
 
 // forget removes e from the map if nothing needs it; n.mu and e.mu are held.
 func (n *Node) forget(e *entity) {
+	if s := n.spare; s != nil && s.owner == e && (s.live != e.db || s.stage.Image != e.db.Published()) {
+		n.dropCopy()
+	}
 	if e.refs == 0 && e.db == nil && e.unresolved == nil && n.entities[e.key] == e {
 		delete(n.entities, e.key)
 	}
@@ -778,21 +808,11 @@ func (n *Node) cacheFor(ctx context.Context, e *entity, need int64) error {
 func (n *Node) fitFor(self *entity, need int64, keepSelf bool) bool {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	selfWarm := n.warmSize(self.key)
-	selfBytes := int64(0)
-	if keepSelf {
-		selfBytes = self.bytes.Load()
+	if !n.reclaim(self, need-n.warmSize(self.key), keepSelf) {
+		return false
 	}
-	for {
-		_, used, lru := n.scan(time.Time{}, self)
-		if n.reserved+used+selfBytes+n.warmBytes()-selfWarm+n.staging.Load()+need <= n.cfg.Limits.CacheBytes {
-			n.reserved += need
-			return true
-		}
-		if !n.evictWarm(self.key) && !n.shed(lru) {
-			return false
-		}
-	}
+	n.reserved += need
+	return true
 }
 
 // trimCache evicts warm files and parks idle resident entities (other than
@@ -800,25 +820,32 @@ func (n *Node) fitFor(self *entity, need int64, keepSelf bool) bool {
 func (n *Node) trimCache(self *entity, headroom int64) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	for {
-		_, used, lru := n.scan(time.Time{}, self)
-		if self != nil {
-			used += self.bytes.Load()
-		}
-		if n.reserved+used+n.warmBytes()+n.staging.Load()+headroom <= n.cfg.Limits.CacheBytes {
-			return
-		}
-		if !n.evictWarm(selfKey(self)) && !n.shed(lru) {
-			return
-		}
-	}
+	n.reclaim(self, headroom, true)
 }
 
-func selfKey(e *entity) string {
-	if e == nil {
-		return ""
+// Caller holds n.mu. Count active spools and pending installations once.
+func (n *Node) cacheRoom(used int64) int64 {
+	return n.cfg.Limits.CacheBytes - used - n.warmBytes() - n.staging.Load() - n.reserved
+}
+
+func (n *Node) reclaim(self *entity, need int64, keepSelf bool) bool {
+	n.retryCleanup()
+	var key string
+	if self != nil {
+		key = self.key
+		if keepSelf {
+			need += self.bytes.Load()
+		}
 	}
-	return e.key
+	for {
+		_, used, lru := n.scan(time.Time{}, self)
+		if need <= n.cacheRoom(used) {
+			return true
+		}
+		if !n.dropCopy() && !n.evictWarm(key) && !n.shed(lru) {
+			return false
+		}
+	}
 }
 
 func (n *Node) unreserve(e *entity) { n.unreserveFor(e, n.buildBytes()) }
@@ -830,21 +857,166 @@ func (n *Node) unreserveFor(e *entity, need int64) {
 	n.mu.Unlock()
 }
 
-// reserveHeadroom reserves need bytes from unused CacheBytes headroom without
-// evicting warm files or parking other resident entities.
-func (n *Node) reserveHeadroom(need int64) bool {
+// An open, verified second image of a particular live DB. Never serve,
+// salvage, park or activate this file independently of its live DB.
+type catchUpCopy struct {
+	owner *entity
+	live  *engine.DB
+	stage *engine.Mirror
+	until time.Time
+}
+
+// stopCatchUpCopy releases the optional staging file, for example before
+// a rolling restart. It leaves readers and updates in progress alone.
+func (n *Node) stopCatchUpCopy() {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	_, used, _ := n.scan(time.Time{}, nil)
-	if n.reserved+used+n.warmBytes()+n.staging.Load()+need > n.cfg.Limits.CacheBytes {
+	n.copyStopped = true
+	n.dropCopy()
+}
+
+func (n *Node) dropOwnerCopy(e *entity) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.spare != nil && n.spare.owner == e {
+		n.dropCopy()
+	}
+}
+
+// Caller holds n.mu.
+func (n *Node) dropCopy() bool {
+	if n.spare == nil {
 		return false
 	}
-	n.reserved += need
+	if n.spare.stage.Discard() != nil {
+		return false // keep charging the file and retry on future pressure
+	}
+	n.reserved -= n.spare.stage.Info.Size()
+	n.spare = nil
 	return true
 }
 
-func (n *Node) releaseHeadroom(need int64) {
+// A second replay is only worthwhile for sparse changes to large files.
+// Restrict it to one delta so that even intermediate truncations (which
+// read every discarded page) cannot turn it into another full scan.
+func (n *Node) mirrorRoom(e *entity, old *engine.DB, size int64, pages []uint32) bool {
+	minimum := n.cfg.CatchUpCopyMinBytes
+	if minimum <= 0 || int64(e.h.PageCount)*head.PageSize < minimum || len(pages) != 1 ||
+		uint64(pages[0])*8 >= uint64(e.h.PageCount) || old.Published().PageCount > e.h.PageCount {
+		return false
+	}
 	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.closed || n.spare != nil || n.mirroring || n.copyStopped {
+		return false
+	}
+	_, used, _ := n.scan(time.Time{}, e)
+	if size > n.cacheRoom(used) {
+		return false
+	}
+	n.mirroring = true
+	e.bytes.Store(size) // charge growth before extending the retired image
+	return true
+}
+
+// Retire after the swap drains old readers. The live size and staging
+// reservation cover both images until we transfer or free the latter.
+func (n *Node) retireStage(ctx context.Context, e *entity, old *engine.DB, need int64, pages []uint32, refs []head.Ref, objs []io.ReaderAt) {
+	size := e.db.Bytes()
+	if ctx.Err() == nil && n.mirrorRoom(e, old, size, pages) && n.mirror(ctx, e, old, need, refs, objs) {
+		return
+	}
+	err := old.Discard()
+	n.mu.Lock()
+	n.chargeCleanup(err, e.bytes.Load())
+	e.bytes.Store(size)
+	n.reserved -= need
+	n.mu.Unlock()
+}
+
+func (n *Node) mirror(ctx context.Context, e *entity, old *engine.DB, need int64, refs []head.Ref, objs []io.ReaderAt) bool {
+	defer func() {
+		n.mu.Lock()
+		n.mirroring = false
+		n.mu.Unlock()
+	}()
+	if err := os.Remove(old.Path() + ".warm.json"); err != nil && !os.IsNotExist(err) {
+		return false
+	}
+	// Order removal of the crash hint before any replay. If the cache
+	// filesystem cannot sync directories, skip this optional optimization.
+	dir, err := os.Open(n.dir)
+	if err != nil {
+		return false
+	}
+	err = dir.Sync()
+	if dir.Close() != nil || err != nil || ctx.Err() != nil {
+		return false
+	}
+	m, err := old.Mirror(ctx, e.h, refs, objs)
+	if err != nil {
+		return false
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.closed || n.spare != nil || n.copyStopped || ctx.Err() != nil {
+		m.Discard()
+		return false
+	}
+	n.spare = &catchUpCopy{e, e.db, m, time.Now().Add(3 * time.Minute)}
+	n.reserved += m.Info.Size() - need
+	return true
+}
+
+// reserveHeadroom reserves need bytes from unused CacheBytes headroom without
+// evicting warm files or parking other resident entities.
+func (n *Node) reserveHeadroom(live *engine.DB, need int64) (*engine.Mirror, bool) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	_, used, _ := n.scan(time.Time{}, nil)
+	room := n.cacheRoom(used)
+	if s := n.spare; s != nil && (s.live == live || need > room) {
+		size := s.stage.Info.Size()
+		if s.live == live && s.stage.Image == live.Published() && need <= room+size && s.stage.Intact() {
+			n.spare = nil
+			n.reserved += need - size
+			return s.stage, true
+		}
+		if n.dropCopy() {
+			room += size
+		}
+	}
+	if need > room {
+		return nil, false
+	}
+	n.reserved += need
+	return nil, true
+}
+
+// Failed cleanup stays charged even if the image was never installed.
+// Retry under pressure and during idle sweeps. Caller holds n.mu.
+func (n *Node) chargeCleanup(err error, size int64) {
+	if file, ok := errors.AsType[*engine.Residue](err); ok {
+		if n.residue == nil {
+			n.residue = make(map[*engine.Residue]int64)
+		}
+		n.residue[file] = size
+		n.reserved += size
+	}
+}
+
+func (n *Node) retryCleanup() {
+	for file, charge := range n.residue {
+		if file.Remove() == nil {
+			delete(n.residue, file)
+			n.reserved -= charge
+		}
+	}
+}
+
+func (n *Node) releaseHeadroom(need int64, err error) {
+	n.mu.Lock()
+	n.chargeCleanup(err, need)
 	n.reserved -= need
 	n.mu.Unlock()
 }
@@ -857,6 +1029,7 @@ func (n *Node) Close(ctx context.Context) error {
 		close(n.done)
 	}
 	n.closed = true
+	n.dropCopy()
 	es := make([]*entity, 0, len(n.entities))
 	for _, e := range n.entities {
 		es = append(es, e)

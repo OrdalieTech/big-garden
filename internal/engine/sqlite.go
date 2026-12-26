@@ -986,6 +986,16 @@ func withCleanup(err error, cleanup ...error) error {
 	return errors.Join(append([]error{err}, cleanup...)...)
 }
 
+// Residue keeps an unsuccessful cache unlink retryable. Only engine-owned
+// files are removed, never a path that failed exclusive creation.
+type Residue struct {
+	error
+	path string
+}
+
+func (r *Residue) Unwrap() error { return r.error }
+func (r *Residue) Remove() error { return removeFiles(r.path) }
+
 func removeFiles(path string) error {
 	var errs []error
 	for _, s := range []string{"", "-wal", "-shm", ".warm.json", ".warm.tmp"} {
@@ -993,7 +1003,10 @@ func removeFiles(path string) error {
 			errs = append(errs, err)
 		}
 	}
-	return errors.Join(errs...)
+	if len(errs) != 0 {
+		return &Residue{errors.Join(errs...), path}
+	}
+	return nil
 }
 
 // fileImage computes the image of a whole database file (activation and

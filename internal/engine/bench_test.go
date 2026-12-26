@@ -39,7 +39,7 @@ func BenchmarkApplyStream(b *testing.B) {
 		if err := f.Truncate(0); err != nil {
 			b.Fatal(err)
 		}
-		if _, pages, err := applyStream(b.Context(), f, Image{}, o.Ref, bytes.NewReader(src.Bytes())); err != nil || pages != n {
+		if _, pages, err := applyStream(b.Context(), f, Image{}, o.Ref, bytes.NewReader(src.Bytes()), nil); err != nil || pages != n {
 			b.Fatalf("pages=%d err=%v", pages, err)
 		}
 	}

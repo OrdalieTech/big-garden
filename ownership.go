@@ -127,6 +127,7 @@ func (n *Node) Release(ctx context.Context, ref Ref) error {
 // node keeps of the deleted incarnation: the local image and the warm file.
 func (n *Node) deleted(e *entity) error {
 	e.discard()
+	n.dropOwnerCopy(e)
 	n.claimWarm(e.key, "")
 	return newError(CodeNotFound, "the entity was deleted", nil)
 }
@@ -174,6 +175,7 @@ func (n *Node) Evict(ctx context.Context, ref Ref) error {
 	}
 	defer n.leave(e)
 	e.discard()
+	n.dropOwnerCopy(e)
 	n.claimWarm(ref.Key, "") // and nothing in the warm tier: the next activation is cold
 	return nil
 }

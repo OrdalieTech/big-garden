@@ -24,6 +24,8 @@ type Stats struct {
 	CollectedBytes, UploadedBytes, DownloadedBytes             uint64
 	ResidentEntities, QueuedRequests, InflightStorage          int64
 	CacheBytes, StagingBytes                                   int64
+	CatchUpCopyBytes                                           int64  // bytes of the idle staging file, already in CacheBytes
+	ReusedCatchUps                                             uint64 // follower swaps using an open mirror instead of a full copy
 	WarmHits, CatchUps, ActivationBytes, WarmEvictions         uint64 // D21: activations from a warm file as is or caught up; bytes GET by activations
 	StaleHeads                                                 uint64 // heads older than one already seen: the store broke its contract (refused)
 	WarmEntities, WarmBytes                                    int64  // the warm tier (also in CacheBytes)
@@ -43,7 +45,7 @@ type counters struct {
 	snapshots, compactions, collections, collected                                             atomic.Uint64
 	snapshotBytes, compactionIn, compactionOut, collectedBytes                                 atomic.Uint64
 	batches                                                                                    [maxBatch]atomic.Uint64
-	warmHits, catchUps, activationBytes, warmEvictions, staleHeads                             atomic.Uint64
+	warmHits, catchUps, activationBytes, warmEvictions, staleHeads, reusedCatchUps             atomic.Uint64
 }
 
 // observe counts the outcome of one public operation on key, and logs one
@@ -135,6 +137,10 @@ func (n *Node) Stats() Stats {
 	}
 	n.wmu.Unlock()
 	s.CacheBytes = n.reserved + s.WarmBytes
+	s.ReusedCatchUps = c.reusedCatchUps.Load()
+	if n.spare != nil {
+		s.CatchUpCopyBytes = n.spare.stage.Info.Size()
+	}
 	for _, e := range n.entities {
 		s.CacheBytes += e.bytes.Load()
 		if t := e.since.Load(); t != 0 {

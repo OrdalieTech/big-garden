@@ -290,6 +290,12 @@ func (s *spool) Write(p []byte) (int, error) {
 		if err != nil {
 			return 0, err
 		}
+		// Spools are only used through this open handle. Unlink before
+		// writing so a retry never leaves uncharged bytes on disk.
+		if err := os.Remove(f.Name()); err != nil {
+			f.Close()
+			return 0, err
+		}
 		s.f = f
 		if _, err := f.Write(s.buf.Bytes()); err != nil {
 			return 0, err
@@ -313,7 +319,6 @@ func (s *spool) ReaderAt() io.ReaderAt {
 func (s *spool) Close() {
 	if s.f != nil {
 		s.f.Close()
-		os.Remove(s.f.Name())
 		s.f = nil
 	}
 }
@@ -918,8 +923,9 @@ checkHead:
 				e.unverified = false
 			}
 			objs, done, oerr := n.objects(ctx, refs[i:], cur, &n.counters.activationBytes, false)
+			var peak uint32
 			if oerr == nil {
-				oerr = engine.CheckObjects(refs[i:], objs)
+				peak, oerr = engine.CheckObjects(refs[i:], objs)
 			}
 			if oerr == nil {
 				// Both catch-up paths install a verified image under e.rw.
@@ -932,36 +938,40 @@ checkHead:
 					e.db, e.h, e.etag = db, cur, obj.ETag
 					e.behindSince.Store(0)
 					e.setValid(issued)
-					e.bytes.Store(db.Bytes())
+					// Staged installs transfer both size charges in retireStage.
+					if db == oldDB {
+						e.bytes.Store(db.Bytes())
+					}
 					n.counters.activations.Add(1)
 					n.counters.catchUps.Add(1)
 				}
 				var stagedErr error
-				need := n.activationBytes(cur)
-				if n.reserveHeadroom(need) {
+				need := int64(max(oldH.PageCount, cur.PageCount, peak))*head.PageSize + 1<<20
+				if spare, ok := n.reserveHeadroom(oldDB, need); ok {
 					stagePath := filepath.Join(n.dir, head.NewID().String()+".db")
-					newDB, newPages, cerr := oldDB.CatchUpCopy(ctx, stagePath, n.maxPages(), cur, refs[i:], objs)
-					n.releaseHeadroom(need)
+					newDB, newPages, cerr := oldDB.CatchUpCopy(ctx, stagePath, spare, n.maxPages(), cur, refs[i:], objs)
 					if cerr == nil {
 						e.rw.Lock()
 						if n.isClosed() || ctx.Err() != nil {
 							e.rw.Unlock()
-							newDB.Discard()
+							n.releaseHeadroom(need, newDB.Discard())
 							done()
 							<-n.recoveries
 							return storeError(cmp.Or(ctx.Err(), context.Canceled))
 						}
 						prev := e.db
 						install(newDB, newPages)
-						e.rw.Unlock()
-						if prev != nil {
-							prev.Discard()
+						if spare != nil && newDB.Path() != stagePath {
+							n.counters.reusedCatchUps.Add(1)
 						}
+						e.rw.Unlock()
 						n.writeSidecar(e)
+						n.retireStage(ctx, e, prev, need, newPages, refs[i:], objs)
 						done()
 						<-n.recoveries
 						return nil
 					}
+					n.releaseHeadroom(need, cerr)
 					if n.isClosed() || ctx.Err() != nil {
 						done()
 						<-n.recoveries
@@ -977,6 +987,22 @@ checkHead:
 						<-n.recoveries
 						return storeError(cmp.Or(ctx.Err(), context.Canceled))
 					}
+					// SQLite's existing side files are already charged. Include
+					// intermediate growth even if the last link shrinks again.
+					if growth := (int64(max(peak, cur.PageCount)) - int64(oldH.PageCount)) * head.PageSize; growth > 0 {
+						n.mu.Lock()
+						ok := n.reclaim(e, growth, true)
+						if ok {
+							e.bytes.Add(growth)
+						}
+						n.mu.Unlock()
+						if !ok {
+							e.rw.Unlock()
+							done()
+							<-n.recoveries
+							return newError(CodeCapacity, "insufficient cache for intermediate delta image", nil)
+						}
+					}
 					n.removeSidecar(oldDB)
 					// All delta bytes are already local and verified; finish in-place apply
 					// without cancelling on shutdown so SIGTERM never destroys a resident DB.
@@ -989,15 +1015,17 @@ checkHead:
 						<-n.recoveries
 						return nil
 					}
-					// CatchUp already removed the dirty file.
+					n.mu.Lock()
+					n.chargeCleanup(cerr, e.bytes.Load())
 					e.clearLocked()
+					n.mu.Unlock()
 					oldDB = nil
 					e.rw.Unlock()
 				}
 			}
 			done()
 			<-n.recoveries
-			if oerr != nil && !miss(oerr) {
+			if oerr != nil && oerr != errNoSpoolRoom && !miss(oerr) {
 				return storeError(oerr)
 			}
 		}
