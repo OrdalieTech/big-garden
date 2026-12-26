@@ -593,8 +593,8 @@ func (n *Node) restoreNew(ctx context.Context, e *entity, h *head.Head, etag str
 	}
 	defer n.unreserveFor(e, need)
 	if tryWarm {
-		if db, pages, ok := n.warmRestore(ctx, e, h, forRead); ok {
-			return db, h, etag, time.Time{}, pages, nil
+		if db, pages, err := n.warmRestore(ctx, e, h, forRead); db != nil || err != nil {
+			return db, h, etag, time.Time{}, pages, err
 		}
 	}
 	var issued time.Time
@@ -727,18 +727,18 @@ func (n *Node) objects(ctx context.Context, refs []head.Ref, h *head.Head, downl
 
 // warmRestore activates h from its warm file, if it has one (D21): an
 // unchanged file only passes the checksum gate of a cold restore; one behind
-// h gets the links after it, the first overlaid. The file leaves the warm
-// tier either way; false means activate cold.
-func (n *Node) warmRestore(ctx context.Context, e *entity, h *head.Head, forRead bool) (*engine.DB, []uint32, bool) {
+// h gets the links after it, the first overlaid. A nil DB without an error
+// means activate cold.
+func (n *Node) warmRestore(ctx context.Context, e *entity, h *head.Head, forRead bool) (*engine.DB, []uint32, error) {
 	path := filepath.Join(n.dir, head.NewID().String()+".db")
 	w, indexed := n.claimWarm(e.key, path)
 	if !indexed {
 		if !forRead || ctx.Err() != nil {
-			return nil, nil, false
+			return nil, nil, nil
 		}
 		var ok bool
 		if w, ok = n.claimLate(h, path); !ok {
-			return nil, nil, false
+			return nil, nil, nil
 		}
 	}
 	refs := links(h)
@@ -757,11 +757,20 @@ func (n *Node) warmRestore(ctx context.Context, e *entity, h *head.Head, forRead
 	failpoint("warm.claim")
 	if ok && i > 0 && w.Image.Sequence <= h.Sequence {
 		objs, done, err := n.objects(ctx, refs[i:], h, &n.counters.activationBytes)
+		// A cold restore would download the snapshot just to retry the
+		// same suffix. Retry the suffix alone after a transient failure.
+		if !miss(err) && store.OutcomeOf(err) == store.Unknown && pause(ctx, rand.N(50*time.Millisecond)) == nil {
+			done()
+			objs, done, err = n.objects(ctx, refs[i:], h, &n.counters.activationBytes)
+		}
 		defer done()
 		failpoint("warm.apply.mid")   // the kill lands inside Restore's overlay
 		if err != nil && !miss(err) { // the store, not the file: keep it for the next attempt
 			n.unclaimWarm(e.key, path, w)
-			return nil, nil, false
+			if _, local := errors.AsType[*os.PathError](err); local { // cold restore needs no spool
+				return nil, nil, nil
+			}
+			return nil, nil, storeError(err)
 		}
 		if err == nil {
 			db, p, err := engine.Restore(ctx, n.drv, path, n.maxPages(), h, objs, &w.Image)
@@ -779,7 +788,7 @@ func (n *Node) warmRestore(ctx context.Context, e *entity, h *head.Head, forRead
 				if indexed { // late claims never clean up a peer's shared paths
 					n.claimWarm(e.key, "")
 				}
-				return db, allPages, true
+				return db, allPages, nil
 			}
 		}
 	}
@@ -787,7 +796,7 @@ func (n *Node) warmRestore(ctx context.Context, e *entity, h *head.Head, forRead
 	if indexed {
 		n.claimWarm(e.key, "")
 	}
-	return nil, nil, false
+	return nil, nil, nil
 }
 
 // miss reports a missing or corrupt object, as opposed to a store failure.

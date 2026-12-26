@@ -724,3 +724,60 @@ func TestWarmQueuedFollowerAdvances(t *testing.T) {
 		})
 	}
 }
+
+func warmBehind(t *testing.T) (*storetest.Mem, *Node, Ref) {
+	t.Helper()
+	mem, dir := storetest.NewMem(), t.TempDir()
+	writer := testNode(t, mem, "writer", nil)
+	ref, _, err := writer.Create(bg, "retry", newReq(t, "create", 1), createKV)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader := warmNode(t, mem, "reader", dir, nil)
+	readAll(t, reader, ref)
+	if err := reader.Close(bg); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writer.Update(bg, ref, newReq(t, "update", 1), put("k", hex.EncodeToString(random(40<<10)))); err != nil {
+		t.Fatal(err)
+	}
+	return mem, warmNode(t, mem, "reader", dir, nil), ref
+}
+
+func TestWarmStrongDeltaRetry(t *testing.T) {
+	mem, n, ref := warmBehind(t)
+	before := lastSeq(mem)
+	var failed atomic.Bool
+	mem.SetPlan(func(at storetest.Attempt) storetest.MemFault {
+		if at.Op == "get" && strings.Contains(at.Key, "/objects/") && !failed.Swap(true) {
+			return storetest.MemFault{Reject: store.Unknown}
+		}
+		return storetest.MemFault{}
+	})
+	if got := readAll(t, n, ref); len(got["k"]) != 80<<10 {
+		t.Fatal("missing updated row")
+	}
+	want := 2
+	if testKey() != nil {
+		want++ // sealed header
+	}
+	if gets := objectGets(mem, before); gets != want || n.Stats().CatchUps != 1 {
+		t.Fatalf("want %d delta GETs and one catch-up, got %d GETs and %d catch-ups", want, gets, n.Stats().CatchUps)
+	}
+}
+
+func TestWarmStrongDeltaRejected(t *testing.T) {
+	mem, n, ref := warmBehind(t)
+	before := lastSeq(mem)
+	mem.SetPlan(func(at storetest.Attempt) storetest.MemFault {
+		if at.Op == "get" && strings.Contains(at.Key, "/objects/") {
+			return storetest.MemFault{Reject: store.Failed}
+		}
+		return storetest.MemFault{}
+	})
+	_, err := n.Read(bg, ref, 1, func(*View) ([]byte, error) { return nil, nil })
+	wantCode(t, err, CodeUnavailable)
+	if gets := objectGets(mem, before); gets != 1 || n.Stats().WarmEntities != 1 {
+		t.Fatalf("want one rejected GET and a parked base, got %d GETs and %d warm entities", gets, n.Stats().WarmEntities)
+	}
+}
