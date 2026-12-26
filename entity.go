@@ -697,11 +697,21 @@ func (n *Node) objects(ctx context.Context, refs []head.Ref, h *head.Head, downl
 	if tail {
 		refs = refs[:len(refs)-1]
 	}
+	// Reserve the disk-backed links through the last consumer, including
+	// retries. Small links stay in memory and the inline tail is in h.
+	var staged int64
+	for _, r := range refs {
+		if r.Bytes > spoolMemory {
+			staged += int64(r.Bytes)
+		}
+	}
+	n.staging.Add(staged)
 	objs, errs, spools := make([]io.ReaderAt, len(refs), len(refs)+1), make([]error, len(refs)), make([]*spool, len(refs))
 	done = func() {
 		for _, s := range spools {
 			s.Close()
 		}
+		n.staging.Add(-staged)
 	}
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, 4)
