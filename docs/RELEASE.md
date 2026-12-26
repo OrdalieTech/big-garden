@@ -1,3 +1,17 @@
+# Milestone v0.7.0 (2026-12-26)
+
+A follower can retain a single verified staging image for repeated sparse changes to large entities. Set `Config.CatchUpCopyMinBytes` to a positive size in bytes to opt in. Zero keeps the existing single-use staging behavior. The spare is evicted first under pressure and expires after three idle minutes at the next sweep. Closing the optional `Config.CatchUpCopyStop` channel disables retention for this Node and asks it to release the spare. The public counters are `Stats.ReusedCatchUps` and `Stats.CatchUpCopyBytes`. See D46 for the ownership and validation rules. Keyed Go literals require no change. Durable formats, read consistency and write identity are unchanged.
+
+Writers can reuse a late warm image of an exact head with complete replay counts. Admission now includes disk-backed recovery spools and intermediate image growth. When a recovery cannot fit, a capacity error may replace an eventual filesystem error. A failed stage unlink remains charged until cleanup succeeds.
+
+On Linux amd64 with Go 1.26.2, four alternating pairs of six measured updates each used a 64 MiB padded database and one 128 KiB replacement at a time after the first untimed swap. The median of the four mean follower times was 43.14 ms with ordinary staging and 2.51 ms with reuse. Process logical writes fell from 66,059 to 307 KiB per update. Each batch read about 800 KB from the in-memory object store. The timings included follower admission, replay, swap and retirement. The test read each version back. The filesystem reported no physical write counts for this test.
+
+Verification included Go vet, the pure-Go package suite, the local RustFS suite, and focused race runs on plaintext and sealed storage. The abrupt-exit test used the local store. The footprint check still exceeds the unchanged 8,300-line target. It measured 9,314 production lines on v0.6.2 and 9,613 here. The other footprint gates passed, including 28 files, 42 exported callables and 18 exported types.
+
+# Patch v0.6.2 (2026-12-26)
+
+A transient warm replay failure retries only the affected link once. Already verified downloads remain available. Unpaced checksum scans buffer sequential reads. Paced background verification keeps its own limits. Focused replay, race and local S3 tests passed.
+
 # Patch v0.6.1 (2026-12-26)
 
 A transient error completing an immutable multipart upload now retries just the completion request. The upload ID and manifest stay fixed. The same four-attempt bound, per-attempt timeout, full jitter and caller deadline apply. A definite denial stops retries. If a reply was lost, a subsequent rejection cannot establish that the object was never written. Without a confirmed success, that outcome remains `Unknown`. Conditional head writes and the storage format are unchanged.
