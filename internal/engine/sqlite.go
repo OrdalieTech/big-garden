@@ -1023,6 +1023,8 @@ type ChecksumPace struct {
 	next     time.Time
 }
 
+const checksumBlock = 1 << 20
+
 // checksumReader supplies one buffered MiB at a time. Charge elapsed disk
 // and checksum time against the interval. A slow read earns no burst credit.
 type checksumReader struct {
@@ -1065,7 +1067,7 @@ func scanImage(ctx context.Context, f *os.File, seq uint64, pace *ChecksumPace) 
 	}
 	var reader io.Reader = io.NewSectionReader(f, 0, st.Size())
 	if pace != nil && st.Size() > 1<<20 {
-		reader = bufio.NewReaderSize(&checksumReader{ctx: ctx, src: reader, pace: pace}, 1<<20)
+		reader = bufio.NewReaderSize(&checksumReader{ctx: ctx, src: pacedPages(f, reader), pace: pace}, checksumBlock)
 	} else if st.Size() > 1<<20 {
 		// ChecksumReader requests one SQLite page per read.
 		reader = bufio.NewReaderSize(reader, 64<<10)

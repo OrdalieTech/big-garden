@@ -1,3 +1,11 @@
+# Patch v0.7.2 (2026-12-26)
+
+Paced Linux checksum scans sample page residency one block ahead. They request release of clean 64 KiB windows that were cold before readahead, retaining the header block and existing demand. A concurrent reader may access a range after the sample. These hints are optional and stop on unsupported or ambiguous cache reports. Checksums, read order, pacing and file format stay the same.
+
+Two alternating pairs on Linux 6.8 and ext4 checked a 16 MiB image with five preloaded pages at 64 MiB/s. Both scans kept all five pages and agreed on the checksum. The image occupied 4,096 cached pages after the ordinary scan and 320 after the hinted scan. Elapsed times ranged from 257 to 260 ms. The fixture measures cache residency, not application latency.
+
+Go vet, pure Go tests, local RustFS and focused race tests passed. The footprint check measured 9,701 production lines against the 8,300 target, up 61 lines. All other footprint checks passed.
+
 # Patch v0.7.1 (2026-12-26)
 
 On Unix, raw delta replay now takes a nonblocking exclusive file lock on an existing image. A cooperating local reader holding a shared flock can keep reading the same bytes across a staged swap. The retired image then cannot become a reusable copy. If only in-place or warm replay fits, the update returns a capacity error and can retry after the reader releases the lock. This applies to follower replay and warm recovery. A cache file is still a private implementation detail. The lock does not fence application writes through SQLite.
