@@ -59,3 +59,21 @@ func TestSharedVerificationBudget(t *testing.T) {
 		}
 	})
 }
+
+func BenchmarkWarmFileImage(b *testing.B) {
+	f, err := os.CreateTemp(b.TempDir(), "image")
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer f.Close()
+	const size = 8 << 20
+	if _, err := f.Write(make([]byte, size)); err != nil {
+		b.Fatal(err)
+	}
+	b.SetBytes(size)
+	for b.Loop() {
+		if _, err := fileImage(f, 7); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

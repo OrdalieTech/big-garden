@@ -1053,6 +1053,9 @@ func scanImage(ctx context.Context, f *os.File, seq uint64, pace *ChecksumPace) 
 	var reader io.Reader = io.NewSectionReader(f, 0, st.Size())
 	if pace != nil && st.Size() > 1<<20 {
 		reader = bufio.NewReaderSize(&checksumReader{ctx: ctx, src: reader, pace: pace}, 1<<20)
+	} else if st.Size() > 1<<20 {
+		// ChecksumReader requests one SQLite page per read.
+		reader = bufio.NewReaderSize(reader, 64<<10)
 	}
 	sum, err := ltx.ChecksumReader(reader, pageSize)
 	return Image{seq, uint32(st.Size() / pageSize), head.Checksum(sum)}, err
