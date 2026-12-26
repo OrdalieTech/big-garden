@@ -840,6 +840,10 @@ func (n *Node) warmRestore(ctx context.Context, e *entity, h *head.Head, forRead
 		}
 		if err == nil {
 			db, p, err := engine.Restore(ctx, n.drv, path, n.maxPages(), h, objs, &w.Image)
+			if errors.Is(err, engine.ErrPinned) {
+				n.unclaimWarm(e.key, path, w)
+				return nil, nil, newError(CodeCapacity, "warm image pinned during catch-up", err)
+			}
 			if err == nil {
 				n.counters.activations.Add(1)
 				if i == len(refs) {

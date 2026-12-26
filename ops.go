@@ -989,6 +989,7 @@ checkHead:
 					}
 					// SQLite's existing side files are already charged. Include
 					// intermediate growth even if the last link shrinks again.
+					before := e.bytes.Load()
 					if growth := (int64(max(peak, cur.PageCount)) - int64(oldH.PageCount)) * head.PageSize; growth > 0 {
 						n.mu.Lock()
 						ok := n.reclaim(e, growth, true)
@@ -1007,6 +1008,14 @@ checkHead:
 					// All delta bytes are already local and verified; finish in-place apply
 					// without cancelling on shutdown so SIGTERM never destroys a resident DB.
 					newPages, cerr := oldDB.CatchUp(context.Background(), n.maxPages(), cur, refs[i:], objs)
+					if errors.Is(cerr, engine.ErrPinned) {
+						e.bytes.Store(before)
+						e.rw.Unlock()
+						n.writeSidecar(e)
+						done()
+						<-n.recoveries
+						return newError(CodeCapacity, "resident image pinned during catch-up", cerr)
+					}
 					if cerr == nil {
 						install(oldDB, newPages)
 						e.rw.Unlock()

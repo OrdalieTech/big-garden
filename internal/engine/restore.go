@@ -14,6 +14,7 @@ import (
 	"math/bits"
 	"os"
 	"reflect"
+	"runtime"
 
 	"github.com/OrdalieTech/big-garden/internal/head"
 	"github.com/superfly/ltx"
@@ -119,7 +120,7 @@ func restore(ctx context.Context, drv *Driver, path string, maxPages uint32, h *
 	if len(objs) != len(refs) || h.PageCount > maxPages {
 		return nil, nil, errors.New("engine: objects do not match the head or exceed the page limit")
 	}
-	f, err := os.OpenFile(path, os.O_RDWR|flag|NoFollow, 0o600)
+	f, err := openTarget(path, flag, from != nil && len(refs) > 0)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -229,7 +230,7 @@ func CheckObjects(refs []head.Ref, objs []io.ReaderAt) (uint32, error) {
 
 // CatchUp applies the delta suffix refs/objs directly onto d's already-verified
 // resident file, updating its rolling checksum incrementally without scanning
-// unchanged pages. On any error the file is removed and d is unusable.
+// unchanged pages. ErrPinned leaves d intact. After any failed replay d is unusable.
 func (d *DB) CatchUp(ctx context.Context, maxPages uint32, h *head.Head, refs []head.Ref, objs []io.ReaderAt) ([]uint32, error) {
 	if len(refs) == 0 || len(refs) != len(objs) || h.PageCount > maxPages {
 		return nil, errors.New("engine: invalid catch-up objects or page limit")
@@ -246,16 +247,35 @@ func (d *DB) CatchUp(ctx context.Context, maxPages uint32, h *head.Head, refs []
 	return pages, nil
 }
 
-// retire transfers the verified image from SQLite to an exclusive writer.
-func (d *DB) retire() (*os.File, error) {
-	if err := d.close(); err != nil {
-		return nil, errors.Join(err, removeFiles(d.path))
-	}
-	f, err := os.OpenFile(d.path, os.O_RDWR|NoFollow, 0o600)
-	if err != nil {
-		err = errors.Join(err, removeFiles(d.path))
+// ErrPinned leaves the old image intact for a reader holding a shared flock.
+var ErrPinned = errors.New("engine: cannot lock image for replay")
+
+// Protect raw overlays of existing files. Unlinking a hint does not revoke
+// a descriptor already held by a reader. Windows byte locks are mandatory
+// and do not implement this Unix advisory protocol.
+func openTarget(path string, flag int, overlay bool) (*os.File, error) {
+	f, err := os.OpenFile(path, os.O_RDWR|flag|NoFollow, 0o600)
+	if err == nil && overlay && runtime.GOOS != "windows" {
+		if lockErr := Lock(f); lockErr != nil {
+			return nil, errors.Join(ErrPinned, lockErr, f.Close())
+		}
 	}
 	return f, err
+}
+
+// Acquire exclusive use before giving up SQLite or modifying a single page.
+func (d *DB) retire() (*os.File, error) {
+	f, err := openTarget(d.path, 0, true)
+	if errors.Is(err, ErrPinned) {
+		return nil, err
+	}
+	if err = errors.Join(err, d.close()); err != nil {
+		if f != nil {
+			f.Close()
+		}
+		return nil, errors.Join(err, removeFiles(d.path))
+	}
+	return f, nil
 }
 
 // Mirror is a second open copy of a verified resident image. It has no

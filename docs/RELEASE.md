@@ -1,3 +1,9 @@
+# Patch v0.7.1 (2026-12-26)
+
+On Unix, raw delta replay now takes a nonblocking exclusive file lock on an existing image. A cooperating local reader holding a shared flock can keep reading the same bytes across a staged swap. The retired image then cannot become a reusable copy. If only in-place or warm replay fits, the update returns a capacity error and can retry after the reader releases the lock. This applies to follower replay and warm recovery. A cache file is still a private implementation detail. The lock does not fence application writes through SQLite.
+
+Three regression cases changed bytes under an open reader on v0.7.0. All three kept byte-identical contents on the patched version and caught up after release. Go vet, the pure-Go package suite, the local RustFS suite and focused race runs with plain and sealed storage passed. The footprint check measured 9,640 production lines against the 8,300 target. The remaining footprint checks passed with the same API and file counts as v0.7.0.
+
 # Milestone v0.7.0 (2026-12-26)
 
 A follower can retain a single verified staging image for repeated sparse changes to large entities. Set `Config.CatchUpCopyMinBytes` to a positive size in bytes to opt in. Zero keeps the existing single-use staging behavior. The spare is evicted first under pressure and expires after three idle minutes at the next sweep. Closing the optional `Config.CatchUpCopyStop` channel disables retention for this Node and asks it to release the spare. The public counters are `Stats.ReusedCatchUps` and `Stats.CatchUpCopyBytes`. See D46 for the ownership and validation rules. Keyed Go literals require no change. Durable formats, read consistency and write identity are unchanged.
