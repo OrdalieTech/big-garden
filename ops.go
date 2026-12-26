@@ -1587,34 +1587,28 @@ func (n *Node) publishUpdate(ctx context.Context, e *entity, req Request, bound 
 		return Result{}, err
 	}
 	buf := n.spool()
-	defer func() { buf.Close() }()
-	delta, err := e.db.Delta(buf)
+	defer buf.Close()
+	obj, err := e.db.Capture(buf, len(h.Deltas), e.replay())
 	if err != nil {
 		return fail(engineError(err))
 	}
 	failpoint("capture")
 	next := *h
 	next.Revision, next.Nonce, next.Sequence, next.Schema = h.Revision+1, head.NewID(), last, schema
-	next.PageCount, next.DatabaseChecksum = delta.PageCount, delta.Ref.PostChecksum
-	if len(h.Deltas) == head.MaxDeltas || e.replay()+uint64(delta.Pages) > 2*uint64(delta.PageCount)+256 {
-		buf.Close() // snapshot on cap (§6 step 7)
-		buf = n.spool()
-		snap, err := e.db.Snapshot(buf)
-		if err != nil {
-			return fail(engineError(err))
-		}
-		ref := placed(h, snap.Ref)
-		next.Snapshot, next.Deltas, next.Tail, c.object, c.pages = ref, []head.Ref{}, nil, &ref, []uint32{snap.Pages}
+	next.PageCount, next.DatabaseChecksum = obj.PageCount, obj.Ref.PostChecksum
+	if obj.Ref.MinSequence == 1 { // snapshot on cap (§6 step 7)
+		ref := placed(h, obj.Ref)
+		next.Snapshot, next.Deltas, next.Tail, c.object, c.pages = ref, []head.Ref{}, nil, &ref, []uint32{obj.Pages}
 		if err := n.putObject(ctx, ref.Key, buf, ref.SHA256); err != nil {
 			return fail(err)
 		}
 		buf.Close()
 	} else {
-		t, tbuf := delta, buf
+		t, tbuf := obj, buf
 		if h.Tail != nil {
 			out := n.spool()
 			defer out.Close()
-			t, err = engine.Compact(ctx, out, []head.Ref{h.Tail.Ref(), delta.Ref},
+			t, err = engine.Compact(ctx, out, []head.Ref{h.Tail.Ref(), obj.Ref},
 				[]io.ReaderAt{bytes.NewReader(h.Tail.Data), buf.ReaderAt()})
 			if err != nil {
 				return fail(engineError(err))

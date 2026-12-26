@@ -37,6 +37,13 @@ const (
 // updated from the old contents of the changed and truncated pages in the
 // main file, which still holds the published image: no full scan.
 func (d *DB) Delta(w io.Writer) (Object, error) {
+	return d.Capture(w, 0, 0)
+}
+
+// Capture implements §6.6–7. The sorted WAL page numbers already determine
+// the exact replay cost. At the cap, read the changed pages as part of the
+// snapshot scan and check both sums without encoding a discarded delta.
+func (d *DB) Capture(w io.Writer, deltas int, replay uint64) (Object, error) {
 	frames, err := d.walPages()
 	if err != nil {
 		return Object{}, err
@@ -46,21 +53,37 @@ func (d *DB) Delta(w io.Writer) (Object, error) {
 		if m.Sequence <= d.pub.Sequence {
 			return errors.New("engine: no mutation to capture")
 		}
-		changed := frames[:0:0]
-		grown := uint32(0)
-		for _, p := range frames {
-			if p <= n {
-				changed = append(changed, p)
-			}
-			if p > d.pub.PageCount && p <= n {
-				grown++
-			}
+		// Cap snapshots skip the delta header, including its base check.
+		if d.pub.Sequence > 0 && d.pub.Checksum&head.ChecksumFlag == 0 {
+			return fmt.Errorf("%w: invalid published checksum", ErrCorrupt)
 		}
+		end, _ := slices.BinarySearch(frames, n+1)
+		changed := frames[:end]
+		replaced, _ := slices.BinarySearch(changed, d.pub.PageCount+1)
+		grown := uint32(end - replaced)
 		if lock := ltx.LockPgno(pageSize); d.pub.PageCount < lock && lock <= n {
-			grown++ // SQLite never writes the lock page (1 GiB offset); ltx excludes it
+			grown++ // SQLite never writes the lock page
 		}
 		if n > d.pub.PageCount && grown != n-d.pub.PageCount {
 			return fmt.Errorf("%w: WAL lacks %d grown pages", ErrCorrupt, n-d.pub.PageCount-grown)
+		}
+		base := ltx.Checksum(d.pub.Checksum)
+		old := make([]byte, pageSize)
+		for _, p := range changed[:replaced] {
+			if err := xorPage(&base, d.main, p, old); err != nil {
+				return err
+			}
+		}
+		for p := n + 1; p <= d.pub.PageCount; p++ { // truncated pages
+			if p == ltx.LockPgno(pageSize) {
+				continue
+			}
+			if err := xorPage(&base, d.main, p, old); err != nil {
+				return err
+			}
+		}
+		if deltas == head.MaxDeltas || replay+uint64(end) > 2*uint64(n)+256 {
+			return d.snapshot(w, m, n, &o, changed, &base)
 		}
 		stmt, err := d.conn.PrepareContext(context.Background(), "SELECT data FROM sqlite_dbpage WHERE pgno = ?")
 		if err != nil {
@@ -71,26 +94,11 @@ func (d *DB) Delta(w io.Writer) (Object, error) {
 		if err != nil {
 			return err
 		}
-		old := make([]byte, pageSize)
-		var data []byte
+		e.sum = base
+		dst := pageScanner{e: e}
 		for _, p := range changed {
-			if err := stmt.QueryRow(p).Scan(&data); err != nil {
-				return err
-			}
-			if p <= d.pub.PageCount {
-				if err := xorPage(&e.sum, d.main, p, old); err != nil {
-					return err
-				}
-			}
-			if err := e.page(p, data); err != nil {
-				return err
-			}
-		}
-		for p := n + 1; p <= d.pub.PageCount; p++ { // truncated pages
-			if p == ltx.LockPgno(pageSize) {
-				continue
-			}
-			if err := xorPage(&e.sum, d.main, p, old); err != nil {
+			dst.pgno = p
+			if err := stmt.QueryRow(p).Scan(&dst); err != nil {
 				return err
 			}
 		}
@@ -98,6 +106,18 @@ func (d *DB) Delta(w io.Writer) (Object, error) {
 		return err
 	})
 	return o, err
+}
+
+// A Scanner can consume the driver's page before Scan returns. Scanning
+// into a []byte would clone every changed page before encoding it.
+type pageScanner struct {
+	e    *encoder
+	pgno uint32
+}
+
+func (s *pageScanner) Scan(value any) error {
+	data, _ := value.([]byte) // page checks the exact length
+	return s.e.page(s.pgno, data)
 }
 
 // Snapshot encodes the current committed image as a full LTX snapshot
@@ -110,42 +130,8 @@ func (d *DB) Snapshot(w io.Writer) (Object, error) {
 	}
 	var o Object
 	err = d.readTx(func(m Meta, n uint32) error {
-		rows, err := d.conn.QueryContext(context.Background(), "SELECT pgno, data FROM sqlite_dbpage")
-		if err != nil {
+		if err := d.snapshot(w, m, n, &o, nil, nil); err != nil {
 			return err
-		}
-		defer rows.Close()
-		e, err := newEncoder(w, n, 1, m.Sequence, 0)
-		if err != nil {
-			return err
-		}
-		var p uint32
-		var data sql.RawBytes
-		for i := uint32(1); rows.Next(); i++ {
-			if err := rows.Scan(&p, &data); err != nil {
-				return err
-			}
-			if p == ltx.LockPgno(pageSize) && p == i {
-				o.Pages++ // counted below as present; never encoded
-				continue
-			}
-			if p != i {
-				return fmt.Errorf("engine: sqlite_dbpage returned page %d at position %d", p, i)
-			}
-			if err := e.page(p, data); err != nil {
-				return err
-			}
-		}
-		if err := rows.Err(); err != nil {
-			return err
-		}
-		skipped := o.Pages
-		if o, err = e.close(); err != nil {
-			return err
-		}
-		o.Pages += skipped
-		if o.Pages != n {
-			return fmt.Errorf("engine: snapshot has %d of %d pages", o.Pages, n)
 		}
 		if st.Size() == 0 && (Image{m.Sequence, n, o.Ref.PostChecksum}) != d.pub {
 			return fmt.Errorf("%w: main file differs from its published image", ErrCorrupt)
@@ -153,6 +139,54 @@ func (d *DB) Snapshot(w io.Writer) (Object, error) {
 		return nil
 	})
 	return o, err
+}
+
+func (d *DB) snapshot(w io.Writer, m Meta, n uint32, o *Object, changed []uint32, sum *ltx.Checksum) error {
+	rows, err := d.conn.QueryContext(context.Background(), "SELECT pgno, data FROM sqlite_dbpage")
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	e, err := newEncoder(w, n, 1, m.Sequence, 0)
+	if err != nil {
+		return err
+	}
+	var p uint32
+	var data sql.RawBytes
+	for i := uint32(1); rows.Next(); i++ {
+		if err := rows.Scan(&p, &data); err != nil {
+			return err
+		}
+		if p == ltx.LockPgno(pageSize) && p == i {
+			o.Pages++ // counted below as present; never encoded
+			continue
+		}
+		if p != i {
+			return fmt.Errorf("engine: sqlite_dbpage returned page %d at position %d", p, i)
+		}
+		if len(changed) > 0 && p == changed[0] {
+			*sum ^= ltx.ChecksumPage(p, data)
+			changed = changed[1:]
+		}
+		if err := e.page(p, data); err != nil {
+			return err
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	skipped := o.Pages
+	if *o, err = e.close(); err != nil {
+		return err
+	}
+	o.Pages += skipped
+	if o.Pages != n {
+		return fmt.Errorf("engine: snapshot has %d of %d pages", o.Pages, n)
+	}
+	if sum != nil && (len(changed) != 0 || head.Checksum(*sum|ltx.ChecksumFlag) != o.Ref.PostChecksum) {
+		return fmt.Errorf("%w: snapshot differs from WAL update", ErrCorrupt)
+	}
+	return nil
 }
 
 // readTx runs fn inside a library read transaction with the current meta
@@ -206,7 +240,7 @@ func (d *DB) walPages() ([]uint32, error) {
 			return nil, err
 		}
 		p := be.Uint32(b[:4])
-		if p == 0 || p > head.MaxPages {
+		if p == 0 || p > head.MaxPages || p == ltx.LockPgno(pageSize) {
 			return nil, fmt.Errorf("%w: WAL frame names page %d", ErrCorrupt, p)
 		}
 		pages = append(pages, p)

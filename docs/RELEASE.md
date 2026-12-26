@@ -1,3 +1,11 @@
+# Patch v0.7.3 (2026-12-26)
+
+Capture decides whether the replay cap requires a snapshot from the same sorted WAL pages used for a delta. A forced snapshot checks the rolling and full image checksums in one scan. Ordinary deltas consume SQLite page data while the driver still owns the buffer. This preserves the object format, thresholds and restore rules.
+
+A local in-memory filesystem benchmark used 1,024 random 3,000-byte rows, one Go thread and eight alternating pairs per change density. Changing all rows brought median bytes allocated per ordinary capture from 9.61 MB to 5.39 MB. At the cap, median time fell from 49.8 ms to 28.6 ms and encoded bytes from 6.27 MB to 3.14 MB. With one changed row, forced capture time was essentially unchanged. These measurements exclude storage requests.
+
+The pure Go, vet, local RustFS and plain race runs passed. The sealed race run passed at GOMAXPROCS=3. The 80 ms stale-read test intermittently missed its deadline under CPU contention, also on the previous release. The existing production code budget remains exceeded (9,719 lines against 8,300, previously 9,701).
+
 # Patch v0.7.2 (2026-12-26)
 
 Paced Linux checksum scans sample page residency one block ahead. They request release of clean 64 KiB windows that were cold before readahead, retaining the header block and existing demand. A concurrent reader may access a range after the sample. These hints are optional and stop on unsupported or ambiguous cache reports. Checksums, read order, pacing and file format stay the same.
