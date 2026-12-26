@@ -725,6 +725,19 @@ func (n *Node) objects(ctx context.Context, refs []head.Ref, h *head.Head, downl
 	return objs, done, err
 }
 
+// replayPages returns nil if the warm hint lacks any of the requested links.
+func (w *warmFile) replayPages(refs []head.Ref) []uint32 {
+	pages := make([]uint32, len(refs))
+	for i, r := range refs {
+		p, known := w.Pages[r.SHA256]
+		if !known {
+			return nil
+		}
+		pages[i] = p
+	}
+	return pages
+}
+
 // warmRestore activates h from its warm file, if it has one (D21): an
 // unchanged file only passes the checksum gate of a cold restore; one behind
 // h gets the links after it, the first overlaid. A nil DB without an error
@@ -746,16 +759,9 @@ func (n *Node) warmRestore(ctx context.Context, e *entity, h *head.Head, forRead
 	if i < 0 {
 		i = len(refs)
 	}
-	var pages []uint32
-	pagesOK := true
-	for _, r := range refs[:i] {
-		p, known := w.Pages[r.SHA256]
-		pagesOK = pagesOK && known
-		pages = append(pages, p)
-	}
-	ok := pagesOK || forRead
+	pages := w.replayPages(refs[:i])
 	failpoint("warm.claim")
-	if ok && i > 0 && w.Image.Sequence <= h.Sequence {
+	if (pages != nil || forRead) && i > 0 && w.Image.Sequence <= h.Sequence {
 		objs, done, err := n.objects(ctx, refs[i:], h, &n.counters.activationBytes)
 		// A cold restore would download the snapshot just to retry the
 		// same suffix. Retry the suffix alone after a transient failure.
@@ -781,14 +787,13 @@ func (n *Node) warmRestore(ctx context.Context, e *entity, h *head.Head, forRead
 				} else {
 					n.counters.catchUps.Add(1)
 				}
-				var allPages []uint32
-				if pagesOK {
-					allPages = append(pages, p...)
+				if pages != nil {
+					pages = append(pages, p...)
 				}
 				if indexed { // late claims never clean up a peer's shared paths
 					n.claimWarm(e.key, "")
 				}
-				return db, allPages, nil
+				return db, pages, nil
 			}
 		}
 	}

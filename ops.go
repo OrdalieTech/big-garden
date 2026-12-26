@@ -655,17 +655,7 @@ func (n *Node) attachWarm(ctx context.Context, e *entity, ref Ref) bool {
 		n.claimWarm(e.key, "")
 		return false
 	}
-	refs := links(w.Head)
-	var pages []uint32
-	pagesOK := true
-	for _, r := range refs {
-		p, known := w.Pages[r.SHA256]
-		pagesOK = pagesOK && known
-		pages = append(pages, p)
-	}
-	if !pagesOK {
-		pages = nil
-	}
+	pages := w.replayPages(links(w.Head))
 	h := *w.Head
 	e.rw.Lock()
 	if e.db != nil {
@@ -932,6 +922,20 @@ checkHead:
 				oerr = engine.CheckObjects(refs[i:], objs)
 			}
 			if oerr == nil {
+				// Both catch-up paths install a verified image under e.rw.
+				install := func(db *engine.DB, pages []uint32) {
+					if prev := links(oldH); len(e.pages) >= i && len(prev) >= i && slices.Equal(prev[:i], refs[:i]) {
+						e.pages = append(slices.Clone(e.pages[:i]), pages...)
+					} else {
+						e.pages = nil
+					}
+					e.db, e.h, e.etag = db, cur, obj.ETag
+					e.behindSince.Store(0)
+					e.setValid(issued)
+					e.bytes.Store(db.Bytes())
+					n.counters.activations.Add(1)
+					n.counters.catchUps.Add(1)
+				}
 				var stagedErr error
 				need := n.activationBytes(cur)
 				if n.reserveHeadroom(need) {
@@ -948,18 +952,7 @@ checkHead:
 							return storeError(cmp.Or(ctx.Err(), context.Canceled))
 						}
 						prev := e.db
-						if e.pages != nil && oldH != nil && len(links(oldH)) >= i && slices.Equal(links(oldH)[:i], refs[:i]) {
-							e.pages = append(slices.Clone(e.pages[:i]), newPages...)
-						} else {
-							e.pages = nil
-						}
-						e.db, e.h, e.etag = newDB, cur, obj.ETag
-						e.behindSince.Store(0)
-						e.unverified = false
-						e.setValid(issued)
-						e.bytes.Store(newDB.Bytes())
-						n.counters.activations.Add(1)
-						n.counters.catchUps.Add(1)
+						install(newDB, newPages)
 						e.rw.Unlock()
 						if prev != nil {
 							prev.Discard()
@@ -989,18 +982,7 @@ checkHead:
 					// without cancelling on shutdown so SIGTERM never destroys a resident DB.
 					newPages, cerr := oldDB.CatchUp(context.Background(), n.maxPages(), cur, refs[i:], objs)
 					if cerr == nil {
-						if e.pages != nil && oldH != nil && len(links(oldH)) >= i && slices.Equal(links(oldH)[:i], refs[:i]) {
-							e.pages = append(slices.Clone(e.pages[:i]), newPages...)
-						} else {
-							e.pages = nil
-						}
-						e.h, e.etag = cur, obj.ETag
-						e.behindSince.Store(0)
-						e.unverified = false
-						e.setValid(issued)
-						e.bytes.Store(oldDB.Bytes())
-						n.counters.activations.Add(1)
-						n.counters.catchUps.Add(1)
+						install(oldDB, newPages)
 						e.rw.Unlock()
 						n.writeSidecar(e)
 						done()
