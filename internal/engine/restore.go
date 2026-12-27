@@ -574,11 +574,22 @@ func applyDecoder(ctx context.Context, f *os.File, img Image, ref head.Ref, dec 
 		if err == nil && (ph.Pgno <= prev || ph.Pgno > hd.Commit || (snapshot && ph.Pgno != prev+1)) {
 			err = fmt.Errorf("%w: page %d after %d (commit %d)", ErrCorrupt, ph.Pgno, prev, hd.Commit)
 		}
-		if err == nil && ph.Pgno <= count {
-			err = xorPage(&sum, f, ph.Pgno, old)
-		}
 		if err != nil {
 			return img, 0, err
+		}
+		prev, carried = ph.Pgno, carried+1
+		if ph.Pgno <= count {
+			if _, err := f.ReadAt(old, int64(ph.Pgno-1)*pageSize); err != nil {
+				return img, 0, err
+			}
+			// A compacted delta can cover changes already present (D21).
+			// Equal pages cancel in the checksum and need no write.
+			if bytes.Equal(old, data) {
+				continue
+			}
+			sum ^= ltx.ChecksumPage(ph.Pgno, old)
+		} else {
+			grown++
 		}
 		used += pageSize
 		if used == len(block) || ph.Pgno == hd.Commit || ph.Pgno+1 == ltx.LockPgno(pageSize) {
@@ -588,10 +599,6 @@ func applyDecoder(ctx context.Context, f *os.File, img Image, ref head.Ref, dec 
 			used = 0
 		}
 		sum ^= ltx.ChecksumPage(ph.Pgno, data)
-		prev, carried = ph.Pgno, carried+1
-		if ph.Pgno > count {
-			grown++
-		}
 		if dropCache && used == 0 {
 			dropper.advance(int64(ph.Pgno) * pageSize)
 		}

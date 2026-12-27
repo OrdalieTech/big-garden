@@ -292,11 +292,13 @@ func TestCatchUpCopyRecoversBadMirror(t *testing.T) {
 type compactReader struct {
 	io.ReaderAt
 	n      int64
+	calls  int
 	cancel context.CancelFunc
 }
 
 func (r *compactReader) ReadAt(p []byte, off int64) (int, error) {
 	n, err := r.ReaderAt.ReadAt(p, off)
+	r.calls++
 	r.n += int64(n)
 	if r.cancel != nil {
 		r.cancel()
@@ -391,5 +393,99 @@ func BenchmarkCompactSpool(b *testing.B) {
 		if _, err := Compact(bg, io.Discard, f.head.Deltas, inputs); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+// An append-mode handle rejects WriteAt. Replaying a page that is already
+// present must still count it and validate the resulting image.
+func TestReplayIdenticalPage(t *testing.T) {
+	f, err := os.OpenFile(filepath.Join(t.TempDir(), "image"), os.O_CREATE|os.O_TRUNC|os.O_RDWR|os.O_APPEND, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	data := bytes.Repeat([]byte{0x5f}, pageSize)
+	if _, err := f.Write(data); err != nil {
+		t.Fatal(err)
+	}
+	base := Image{1, 1, head.Checksum(ltx.ChecksumPage(1, data))}
+	var buf bytes.Buffer
+	enc, err := newEncoder(&buf, 1, 2, 2, base.Checksum)
+	if err != nil {
+		t.Fatal(err)
+	}
+	enc.sum = 0 // page 1 replaces the only page
+	if err := enc.page(1, data); err != nil {
+		t.Fatal(err)
+	}
+	o, err := enc.close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, pages, err := apply(bg, f, base, o.Ref, bytes.NewReader(buf.Bytes()), false)
+	if err != nil || got != (Image{2, 1, base.Checksum}) || pages != 1 {
+		t.Fatalf("replayed %+v with %d frames: %v", got, pages, err)
+	}
+	o.Ref.PostChecksum ^= 1
+	if _, _, err := apply(bg, f, base, o.Ref, bytes.NewReader(buf.Bytes()), false); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("bad checksum accepted: %v", err)
+	}
+}
+
+// A follower can be inside the compacted sequence range. Verify the whole
+// file including unchanged pages and the original frame count.
+func TestReplayCompactedOverlap(t *testing.T) {
+	f, _ := compactSpool(t)
+	live := f.restore(t)
+	f.mutate(t, "UPDATE t SET v=2 WHERE rowid=1")
+	f.publish(t, false)
+	var buf bytes.Buffer
+	o, err := Compact(bg, &buf, f.head.Deltas, readers(f.objs[1:]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pages, err := live.CatchUp(bg, 1000, &f.head, []head.Ref{o.Ref}, []io.ReaderAt{bytes.NewReader(buf.Bytes())})
+	if err != nil || len(pages) != 1 || pages[0] != o.Pages || live.Published() != f.d.Published() {
+		t.Fatalf("caught up %+v with %v frames, want %+v with %d: %v", live.Published(), pages, f.d.Published(), o.Pages, err)
+	}
+	want, err := os.ReadFile(f.d.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(live.path); err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("replayed file differs from published image: %v", err)
+	}
+}
+
+// The off-lock encoder must emit the same bytes as the SQLite reader,
+// including a short final block. A short copy still fails.
+func TestSnapshotFileBlocks(t *testing.T) {
+	f, _ := compactSpool(t)
+	image := f.d.Published()
+	var fromDB, fromFile bytes.Buffer
+	imageData, err := os.ReadFile(f.d.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := f.d.Snapshot(&fromDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := &compactReader{ReaderAt: bytes.NewReader(imageData)}
+	got, err := SnapshotFile(&fromFile, src, image)
+	if err != nil || got != want || !bytes.Equal(fromDB.Bytes(), fromFile.Bytes()) {
+		t.Fatalf("file snapshot mismatch %v", err)
+	}
+	t.Logf("%d pages in %d reads", image.PageCount, src.calls)
+	if src.n != int64(len(imageData)) || src.calls > (len(imageData)+(64<<10)-1)/(64<<10) {
+		t.Errorf("read %d bytes in %d calls for %d", src.n, src.calls, len(imageData))
+	}
+	if _, err := SnapshotFile(io.Discard, bytes.NewReader(imageData[:len(imageData)-1]), image); err == nil {
+		t.Error("short copy accepted")
+	}
+	bad := imageData
+	bad[len(bad)-1] ^= 1
+	if _, err := SnapshotFile(io.Discard, bytes.NewReader(bad), image); !errors.Is(err, ErrCorrupt) {
+		t.Errorf("damaged copy: %v", err)
 	}
 }

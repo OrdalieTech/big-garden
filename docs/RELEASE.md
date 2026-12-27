@@ -1,3 +1,9 @@
+# Patch v0.7.7 (2026-12-27)
+
+Replaying a delta skips the writes for byte-identical resident pages. Snapshot encoding from a private file copy batches reads up to 64 KiB. No new options, storage format or wire changes. See D50.
+
+Vet, pure Go tests, local RustFS, plain and sealed race tests passed. The existing production code budget remains exceeded (9,741 lines against 8,300, previously 9,725).
+
 # Patch v0.7.6 (2026-12-27)
 
 Compaction checks frame bounds and hashes the local inputs as it counts pages. This removes one of three complete local reads per input. The compactor still starts only after all inputs pass verification. In-place restore keeps its full preflight.

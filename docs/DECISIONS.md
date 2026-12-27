@@ -414,3 +414,11 @@ After releasing the admission slot, discard the rejected image under the existin
 Compaction needs both a trustworthy chain and a bitmap of the pages that can survive the merge. Previously each local object was scanned to check its bytes, decoded to build the bitmap, then read by the pinned compactor. The streaming frame guard already bounds each block before decode. Hash the bytes through that guard while building the bitmap, then require exact length, digest, trailer and chain checks before starting the compactor. Discard the bitmap on failure. Keep the separate preflight for in-place restore, where decoding can modify the database.
 
 `TestCompactPasses` observes two complete reads per object for both inline and disk inputs. One extra byte, a short or corrupt object, an excessive frame and a closed spool all fail before output. Cancellation after the first read of a 2 MiB input now stops within the initial 64 KiB buffer. No new public interfaces, storage requests or persisted state. Sharing the header check and guard reduces production code by nine lines.
+
+## D50. Avoid rewriting identical replay pages and batch copied image reads
+
+A delta can overlap a previously applied range. After checking frame order and bounds, compare each existing page with the bytes already fetched for checksum replacement. An equal page contributes the same checksum twice, so it leaves the rolling checksum unchanged. Count it as a carried frame and skip the write. Growth, truncation, trailer, object digest and the final full rehash for an overlapping restore retain their original checks.
+
+The off-lock snapshot encoder now reads the private image in consecutive blocks of at most 64 KiB, stopping before the reserved SQLite lock page. It still encodes and checksums individual pages. The wire object, sequence, admission and locking protocol stay unchanged.
+
+In seven local overlap trials the same 515 input pages required four writes instead of 515. A 522-page copy needed 33 reads and produced the identical object. A streamed 262,156-page fixture skipped the reserved page and matched the independent page checksum. The sparse four-page control wrote the same bytes and its timing range overlapped.

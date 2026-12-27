@@ -344,24 +344,37 @@ func SnapshotFile(w io.Writer, f io.ReaderAt, img Image) (Object, error) {
 	if err != nil {
 		return Object{}, err
 	}
-	buf, skipped := make([]byte, pageSize), uint32(0)
-	for p := uint32(1); p <= img.PageCount; p++ {
-		if p == ltx.LockPgno(pageSize) {
-			skipped++ // never written by SQLite, never encoded
+	// Read the copy sequentially in bounded blocks, stopping before
+	// SQLite's lock page. It is counted, never read or encoded.
+	const pages = (64 << 10) / pageSize
+	buf := make([]byte, min(img.PageCount, pages)*pageSize)
+	lock := ltx.LockPgno(pageSize)
+	for p := uint32(1); p <= img.PageCount; {
+		if p == lock {
+			e.obj.Pages++
+			p++
 			continue
 		}
-		if _, err := f.ReadAt(buf, int64(p-1)*pageSize); err != nil {
+		n := min(pages, img.PageCount-p+1)
+		if p < lock {
+			n = min(n, lock-p)
+		}
+		block := buf[:n*pageSize]
+		if _, err := f.ReadAt(block, int64(p-1)*pageSize); err != nil {
 			return Object{}, err
 		}
-		if err := e.page(p, buf); err != nil {
-			return Object{}, err
+		for page := range slices.Chunk(block, pageSize) {
+			if err := e.page(p, page); err != nil {
+				return Object{}, err
+			}
+			p++
 		}
 	}
 	o, err := e.close()
 	if err != nil {
 		return Object{}, err
 	}
-	if o.Pages += skipped; o.Ref.PostChecksum != img.Checksum {
+	if o.Ref.PostChecksum != img.Checksum {
 		return Object{}, fmt.Errorf("%w: the image copy does not end at its checksum", ErrCorrupt)
 	}
 	return o, nil
