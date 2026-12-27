@@ -1,3 +1,11 @@
+# Release v0.8.0 (2026-12-27)
+
+A reader that encounters a database over its local size limit now keeps the previous image accounted for until it is actually released. The failed sync still returns an error. A later sync can recover when the image fits.
+
+Readers that opt into staging copies can now reuse one across a batch of small, verified updates. The new optional Config.CatchUpCopyIdleTimeout controls how long it may remain idle. Zero keeps the three-minute default. Cache pressure, owner eviction or an explicit stop can release it sooner. Staging copies remain disabled by default. Storage, verification and read semantics are unchanged. See D52.
+
+In 32 local pairs with two small publications per read on a 4 MiB image, median process writes were 4,292,567 bytes with ordinary copies and 85,767 bytes with reuse. These are local process counters. Vet, pure Go tests, local RustFS, plain and sealed race suites passed. The footprint check still exceeds the 8,300-line target at 9,745 production lines, up from 9,732. The remaining footprint checks passed.
+
 # Patch v0.7.8 (2026-12-27)
 
 Cache admission now accounts for a restored image while readers still hold the previous one. The recovery slot is available for other work during this wait. The installed image is charged at its live size after the swap. No protocol, storage format or API changes. See D51.

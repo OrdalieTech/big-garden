@@ -902,12 +902,22 @@ func (n *Node) dropCopy() bool {
 }
 
 // A second replay is only worthwhile for sparse changes to large files.
-// Restrict it to one delta so that even intermediate truncations (which
-// read every discarded page) cannot turn it into another full scan.
-func (n *Node) mirrorRoom(e *entity, old *engine.DB, size int64, pages []uint32) bool {
-	minimum := n.cfg.CatchUpCopyMinBytes
-	if minimum <= 0 || int64(e.h.PageCount)*head.PageSize < minimum || len(pages) != 1 ||
-		uint64(pages[0])*8 >= uint64(e.h.PageCount) || old.Published().PageCount > e.h.PageCount {
+// The stage reservation includes the initial and every intermediate
+// image. Reuse only if none is larger than the final one. Each discarded
+// non-lock page is then offset by at least one carried growth page.
+func (n *Node) mirrorRoom(e *entity, size, need int64, pages []uint32) bool {
+	minimum, final := n.cfg.CatchUpCopyMinBytes, e.h.PageCount
+	if minimum <= 0 || int64(final)*head.PageSize < minimum || len(pages) == 0 || need != n.activationBytes(e.h) {
+		return false
+	}
+	var carried uint64
+	for _, count := range pages {
+		carried += uint64(count)
+	}
+	if len(pages) > 1 {
+		carried *= 2 // Include reads of discarded pages.
+	}
+	if carried*8 >= uint64(final) {
 		return false
 	}
 	n.mu.Lock()
@@ -928,7 +938,7 @@ func (n *Node) mirrorRoom(e *entity, old *engine.DB, size int64, pages []uint32)
 // reservation cover both images until we transfer or free the latter.
 func (n *Node) retireStage(ctx context.Context, e *entity, old *engine.DB, need int64, pages []uint32, refs []head.Ref, objs []io.ReaderAt) {
 	size := e.db.Bytes()
-	if ctx.Err() == nil && n.mirrorRoom(e, old, size, pages) && n.mirror(ctx, e, old, need, refs, objs) {
+	if ctx.Err() == nil && n.mirrorRoom(e, size, need, pages) && n.mirror(ctx, e, old, need, refs, objs) {
 		return
 	}
 	err := old.Discard()
@@ -968,7 +978,7 @@ func (n *Node) mirror(ctx context.Context, e *entity, old *engine.DB, need int64
 		m.Discard()
 		return false
 	}
-	n.spare = &catchUpCopy{e, e.db, m, time.Now().Add(3 * time.Minute)}
+	n.spare = &catchUpCopy{e, e.db, m, time.Now().Add(n.cfg.CatchUpCopyIdleTimeout)}
 	n.reserved += m.Info.Size() - need
 	return true
 }

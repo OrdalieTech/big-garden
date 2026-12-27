@@ -93,6 +93,10 @@ type Config struct {
 	// least this big. Charged against CacheBytes and evicted before warm
 	// files. The default (zero) retains no staging file.
 	CatchUpCopyMinBytes int64
+	// CatchUpCopyIdleTimeout controls how long an unused staging file
+	// survives between swaps. Zero defaults to three minutes. Pressure,
+	// owner eviction and CatchUpCopyStop can release it sooner.
+	CatchUpCopyIdleTimeout time.Duration
 	// Closing CatchUpCopyStop asks the Node to drop the optional idle
 	// file and stop retaining copies for the remainder of its lifetime.
 	// Readers and in-flight updates continue normally.

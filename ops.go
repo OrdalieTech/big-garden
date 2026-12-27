@@ -920,7 +920,9 @@ checkHead:
 	// e.rw (serialized by n.recoveries). When CacheBytes headroom allows, stage
 	// CatchUp onto a copy outside e.rw and swap pointers under a sub-ms e.rw.Lock();
 	// when headroom is tight, fall back to in-place CatchUp.
-	if oldDB != nil && oldH != nil && oldH.Incarnation == cur.Incarnation && oldDB.Published().Sequence < cur.Sequence {
+	// CatchUp rejects an oversized head before retiring its input.
+	// Never clear or uncharge that still-open image as a failed replay.
+	if oldDB != nil && oldH != nil && oldH.Incarnation == cur.Incarnation && oldDB.Published().Sequence < cur.Sequence && cur.PageCount <= n.maxPages() {
 		refs := links(cur)
 		i := slices.IndexFunc(refs, func(r head.Ref) bool { return r.MaxSequence > oldDB.Published().Sequence })
 		if i > 0 && i < len(refs) {

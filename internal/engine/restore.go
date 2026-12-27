@@ -311,11 +311,11 @@ func (s *Mirror) Intact() bool {
 	return true
 }
 
-// Mirror replays one already checked suffix on a retired resident.
+// Mirror replays an already checked suffix on a retired resident.
 // The open file must be discarded or consumed by CatchUpCopy.
 func (d *DB) Mirror(ctx context.Context, h *head.Head, refs []head.Ref, objs []io.ReaderAt) (*Mirror, error) {
-	if len(refs) != 1 || len(objs) != 1 {
-		return nil, errors.New("engine: expected one verified delta")
+	if len(refs) == 0 || len(refs) != len(objs) {
+		return nil, errors.New("engine: expected verified deltas")
 	}
 	f, err := d.retire()
 	if err != nil {

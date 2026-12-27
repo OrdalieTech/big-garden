@@ -102,12 +102,15 @@ func (c Config) validate() (Config, error) {
 		return c, invalid("Config.Prefix must be 1..256 bytes of UTF-8 '/'-separated segments, none empty, '.' or '..'")
 	case c.CacheDir == "":
 		return c, invalid("Config.CacheDir is required")
+	case c.CatchUpCopyIdleTimeout < 0:
+		return c, invalid("Config.CatchUpCopyIdleTimeout must not be negative")
 	case c.Key != nil && len(c.Key) != 32:
 		return c, invalid("Config.Key must have 32 bytes")
 	}
 	if err = head.ValidNode(c.NodeID); err != nil {
 		return c, invalid(err.Error())
 	}
+	orDefault(&c.CatchUpCopyIdleTimeout, 3*time.Minute)
 	c.Key = bytes.Clone(c.Key)
 	c.Limits, err = c.Limits.resolve()
 	return c, err

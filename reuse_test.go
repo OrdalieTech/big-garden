@@ -97,6 +97,90 @@ func TestRepeatedFollowerReuse(t *testing.T) {
 	}
 }
 
+func TestSparseSuffixFollowerReuse(t *testing.T) {
+	// Sealed publication keeps each update as a separate link.
+	store := newStore(t)
+	writer, err := keyedNode(t, store, "writer", make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := writer.cfg
+	cfg.NodeID, cfg.CacheDir, cfg.CatchUpCopyMinBytes = "reader", t.TempDir(), 1
+	n, err := open(bg, cfg, store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { n.Close(bg) })
+	ref := paddedRef(t, writer, 2)
+	if got := readAll(t, n, ref)["n"]; got != "0" {
+		t.Fatalf("initial value %q", got)
+	}
+	e, err := n.enter(bg, ref.Key, nil, nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	initial := e.db.Path()
+	pages := e.h.PageCount
+	size, need := e.db.Bytes(), n.activationBytes(e.h)
+	for _, tc := range []struct {
+		need   int64
+		frames []uint32
+	}{
+		{need + 4096, []uint32{1, 1}},                // intermediate image is larger
+		{need, []uint32{pages/32 + 1, pages/32 + 1}}, // combined replay exceeds budget
+		{need, []uint32{pages/8 + 1}},
+		{need, nil},
+	} {
+		if n.mirrorRoom(e, size, tc.need, tc.frames) {
+			n.leave(e)
+			t.Fatalf("retaining unexpected stage, need=%d frames=%v", tc.need, tc.frames)
+		}
+	}
+	n.leave(e)
+	for burst := range 2 {
+		seq := 2*burst + 1
+		value := fmt.Sprint(seq)
+		if _, err := writer.Update(bg, ref, newReq(t, value, 1), put("n", value)); err != nil {
+			t.Fatal(err)
+		}
+		path := advanceReader(t, writer, n, ref, seq+1)
+		if (path == initial) != (burst == 1) {
+			t.Fatalf("unexpected stage path after batch %d: %s", seq, path)
+		}
+		if st := n.Stats(); st.CatchUpCopyBytes == 0 || st.ReusedCatchUps != uint64(burst) {
+			t.Fatalf("batch %d: copy=%d reused=%d", seq, st.CatchUpCopyBytes, st.ReusedCatchUps)
+		}
+	}
+}
+
+// The publisher may have a larger per-entity allowance. A failed
+// catch-up must not lose track of a live, still-open resident file.
+func TestFollowerAboveLocalLimit(t *testing.T) {
+	w, n, ref := repeatedReader(t, 2, true)
+	e, err := n.enter(bg, ref.Key, nil, nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer n.leave(e)
+	prior := e.db
+	before := e.bytes.Load()
+	n.cfg.Limits.EntityBytes = int64(e.h.PageCount) * 4096
+	if _, err := w.Update(bg, ref, newReq(t, "grow", 1), func(tx *Tx) ([]byte, error) {
+		_, err := tx.Exec(bg, "INSERT INTO padding VALUES(zeroblob(131072))")
+		return nil, err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	err = n.syncFollower(bg, e, ref)
+	if err == nil || e.db != prior || e.bytes.Load() != before {
+		t.Fatalf("limit failure: %v, resident retained=%t, bytes=%d want %d", err, e.db == prior, e.bytes.Load(), before)
+	}
+	n.cfg.Limits.EntityBytes = 6 << 20
+	if err := n.syncFollower(bg, e, ref); err != nil || e.db.Published().PageCount*4096 <= uint32(before) {
+		t.Fatalf("follow after restoring the budget: %v", err)
+	}
+}
+
 func TestReuseDropsAndRevalidates(t *testing.T) {
 	for _, tc := range []string{"off", "minimum", "discard", "other activation", "changed", "timestamp", "replaced", "evict", "tight", "sidecar", "close"} {
 		t.Run(tc, func(t *testing.T) {
@@ -401,6 +485,29 @@ func TestReuseStop(t *testing.T) {
 	advanceReader(t, w, r, ref, 2)
 	if st := r.Stats(); st.CatchUpCopyBytes != 0 || st.ReusedCatchUps != 0 {
 		t.Fatalf("mirror enabled after stop: %+v", st)
+	}
+}
+
+func TestCopyRetention(t *testing.T) {
+	w, n, ref := repeatedReader(t, 2, true)
+	cfg := n.cfg
+	if cfg.CatchUpCopyIdleTimeout != 3*time.Minute {
+		t.Fatal("unexpected default retention")
+	}
+	cfg.CatchUpCopyIdleTimeout = -time.Second
+	if _, err := cfg.validate(); err == nil {
+		t.Fatal("negative retention accepted")
+	}
+	n.cfg.CatchUpCopyIdleTimeout = 20 * time.Minute
+	start := time.Now()
+	advanceReader(t, w, n, ref, 1)
+	n.sweepIdle(start.Add(10 * time.Minute))
+	if n.Stats().CatchUpCopyBytes == 0 {
+		t.Fatal("dropped copy before configured timeout")
+	}
+	n.sweepIdle(time.Now().Add(20 * time.Minute))
+	if n.Stats().CatchUpCopyBytes != 0 {
+		t.Fatal("expired copy still charged")
 	}
 }
 

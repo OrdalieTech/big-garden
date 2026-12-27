@@ -75,6 +75,8 @@ type Config struct {
 
 	CatchUpCopyMinBytes	int64
 
+	CatchUpCopyIdleTimeout	time.Duration
+
 	CatchUpCopyStop	<-chan struct{}
 
 	Extend	func(*sqlite.Driver) error
