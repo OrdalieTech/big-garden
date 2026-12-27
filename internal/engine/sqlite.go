@@ -996,6 +996,9 @@ type Residue struct {
 func (r *Residue) Unwrap() error { return r.error }
 func (r *Residue) Remove() error { return removeFiles(r.path) }
 
+// DiscardCacheFiles removes a cache image and its side files before or after open.
+func DiscardCacheFiles(path string) error { return removeFiles(path) }
+
 func removeFiles(path string) error {
 	var errs []error
 	for _, s := range []string{"", "-wal", "-shm", ".warm.json", ".warm.tmp"} {

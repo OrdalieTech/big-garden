@@ -469,11 +469,18 @@ func (n *Node) warmSize(key string) int64 {
 // hasWarmHead reports whether key has a warm-tier file whose recorded head
 // matches inc and can be attached directly for ReadStale without scanning.
 func (n *Node) hasWarmHead(key string, inc head.ID) bool {
+	return n.warmHead(key, inc).Head != nil
+}
+
+func (n *Node) warmHead(key string, inc head.ID) warmFile {
 	hash := filepath.Base(head.EntityDir(key))
 	n.wmu.Lock()
 	w, ok := n.warm[hash]
 	n.wmu.Unlock()
-	return ok && w.Head != nil && w.Head.Namespace == n.ns && w.Head.Key == key && !w.Head.Deleted && w.Head.Incarnation == inc
+	if ok && w.Head != nil && w.Head.Namespace == n.ns && w.Head.Key == key && !w.Head.Deleted && w.Head.Incarnation == inc {
+		return w
+	}
+	return warmFile{}
 }
 
 // claimWarm moves key's warm file, if any, to path and returns its hint;
@@ -491,6 +498,40 @@ func (n *Node) claimWarm(key, path string) (warmFile, bool) {
 		return w, false
 	}
 	return w, ok && os.Rename(name+".db", path) == nil
+}
+
+// A stale read can open a parked image without a recovery. Transfer its
+// charge under the same admission lock, including the usual allowance
+// for SQLite side files. The caller holds e.mu, so this key cannot be
+// reparked during admission. Never consume a different incarnation.
+func (n *Node) claimForAttach(e *entity, inc head.ID, path string) (warmFile, int64) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	w := n.warmHead(e.key, inc)
+	if w.Head == nil {
+		return warmFile{}, 0
+	}
+	need := max(w.bytes, n.activationBytes(w.Head))
+	if !n.reclaim(e, need-w.bytes, true) {
+		return warmFile{}, 0
+	}
+	hash := filepath.Base(head.EntityDir(e.key))
+	name := filepath.Join(n.warmDir, hash)
+	n.wmu.Lock()
+	defer n.wmu.Unlock()
+	if n.warm[hash].Head != w.Head {
+		return warmFile{}, 0
+	}
+	if os.Rename(name+".db", path) != nil {
+		if _, err := os.Lstat(name + ".db"); os.IsNotExist(err) {
+			n.warmDel(hash)
+		}
+		return warmFile{}, 0
+	}
+	n.warmDel(hash)
+	os.Remove(name + ".json")
+	n.reserved += need
+	return w, need
 }
 
 // claimLate checks just this key when a peer parked it after Open.

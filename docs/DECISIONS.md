@@ -462,3 +462,11 @@ Activation already prepares and verifies a replacement before the swap when both
 Keep both charges until retirement completes. Under the capacity mutex move failed cleanup into the existing retryable residue accounting before releasing the retired charge. If the images cannot coexist, detach the old database before retirement and reserve new space only after accounting for the result. This path still requires a cold restore.
 
 A local test blocked an old SQLite virtual table's disconnect callback. A read of the replacement previously exceeded a 500 ms deadline. With the new ordering the read finished while the callback was still blocked. Separate unlink-failure checks cover both capacity cases. These checks isolate the swap and make no prediction about restore latency. Storage, limits and public contracts are unchanged.
+
+## D56. Carry the cache charge through warm attachment
+
+An initial stale read can attach a parked image without taking a recovery slot. Removing it from the warm inventory used to release the entire charge before SQLite opened the file and readers of a previous handle drained. A competing operation could reserve the same bytes in that interval.
+
+Check the incarnation before admission and keep the existing image charged. Reserve only the extra headroom needed for SQLite side files. When the file moves, exchange its parked charge for the full reservation while holding the capacity lock. Replace that reservation with the open database size only after the swap. Release on failure after cleanup, counting any residue against the same budget until deletion succeeds. A failed rename leaves a present source charged.
+
+A local test holds the previous reader gate and makes a competing reservation during attachment. The old code admitted it with 2,139,204 bytes still in use. The new code rejects it. Tests also cover a missing source and failed cleanup. This changes neither the verification requirement nor the storage format.

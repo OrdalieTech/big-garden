@@ -1,3 +1,9 @@
+# Release v0.8.4 (2026-12-27)
+
+Big Garden keeps parked SQLite files charged to the cache while they open and wait for existing readers. This prevents a second operation from reserving the same space during a warm attachment. Failed cleanup remains accounted for until removal. No public API or storage changes. See D56.
+
+A regression test caught a competing reservation while 2,139,204 bytes were still in use. The fix passed 20 focused repetitions. Vet, pure Go tests, local RustFS and plain and sealed race suites passed. Production footprint was 9,846 lines against the 8,300 target, up from 9,810. The other footprint checks passed.
+
 # Release v0.8.3 (2026-12-27)
 
 Readers can use a verified replacement while the previous SQLite database closes. Both database images remain charged to the cache until cleanup completes. Failed removal keeps a retryable charge, including when there was room for only one image. Public signatures and storage formats are unchanged. See D55.

@@ -23,6 +23,77 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 )
 
+func TestWarmAttachRollbackAccounting(t *testing.T) {
+	_, n, ref := repeatedReader(t, 2, false)
+	e, err := n.entity(ref.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer n.drop(e)
+	e.mu.Lock()
+	n.park(e)
+	e.mu.Unlock()
+	base := n.Stats().WarmBytes
+	if base == 0 {
+		t.Fatal("missing warm image")
+	}
+
+	e.mu.Lock()
+	_, need := n.claimForAttach(e, ref.Incarnation, filepath.Join(n.dir, "missing-parent", "stage.db"))
+	e.mu.Unlock()
+	if need != 0 {
+		t.Fatal("unexpected rename into missing directory")
+	}
+	if got := n.Stats(); got.CacheBytes != base || got.WarmBytes != base {
+		t.Fatalf("failed rename changed warm=%d cache=%d", got.WarmBytes, got.CacheBytes)
+	}
+
+	wrong := ref
+	wrong.Incarnation = head.NewID()
+	if n.attachWarm(bg, e, wrong) {
+		t.Fatal("attached an image from the wrong incarnation")
+	}
+	if got := n.Stats(); got.CacheBytes != base || got.WarmBytes != base {
+		t.Fatalf("mismatched incarnation changed warm=%d cache=%d", got.WarmBytes, got.CacheBytes)
+	}
+
+	// With the rest of the cache pinned, an opened image could not
+	// grow even by its SQLite side files. Do not lose the parked copy.
+	pinned := n.cfg.Limits.CacheBytes - base
+	if _, ok := n.reserveHeadroom(nil, pinned); !ok {
+		t.Fatal("could not pin idle headroom")
+	}
+	if n.attachWarm(bg, e, ref) || n.Stats().WarmBytes != base {
+		t.Fatal("moved the warm image without room to open it")
+	}
+	n.releaseHeadroom(pinned, nil)
+	if !n.attachWarm(bg, e, ref) || n.Stats().WarmBytes != 0 {
+		t.Fatal("correct incarnation was no longer attachable")
+	}
+}
+
+func TestWarmAttachClearsChargeForMissingSource(t *testing.T) {
+	_, n, ref := repeatedReader(t, 2, false)
+	e, err := n.entity(ref.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer n.drop(e)
+	e.mu.Lock()
+	n.park(e)
+	e.mu.Unlock()
+	warmPath := filepath.Join(n.warmDir, filepath.Base(head.EntityDir(ref.Key))+".db")
+	if err := os.Remove(warmPath); err != nil {
+		t.Fatal(err)
+	}
+	if n.attachWarm(bg, e, ref) {
+		t.Fatal("attached a missing image")
+	}
+	if got := n.Stats().CacheBytes; got != 0 {
+		t.Fatalf("missing file kept %d bytes charged", got)
+	}
+}
+
 // warmNode opens a node on mem with its cache in dir, so a later node can
 // find the warm tier an earlier one left there (D21).
 func warmNode(t *testing.T, mem store.Store, id, dir string, mod func(*Limits)) *Node {

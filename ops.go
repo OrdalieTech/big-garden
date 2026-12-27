@@ -686,36 +686,36 @@ func (n *Node) attachWarm(ctx context.Context, e *entity, ref Ref) bool {
 		n.mu.Unlock()
 	}()
 	path := filepath.Join(n.dir, head.NewID().String()+".db")
-	w, ok := n.claimWarm(e.key, path)
-	if !ok {
-		return false
-	}
-	if w.Head == nil || w.Head.Namespace != n.ns || w.Head.Key != e.key || w.Head.Deleted || w.Head.Incarnation != ref.Incarnation {
-		n.unclaimWarm(e.key, path, w)
+	w, need := n.claimForAttach(e, ref.Incarnation, path)
+	if need == 0 {
 		return false
 	}
 	db, err := engine.OpenWarm(ctx, n.drv, path, n.maxPages(), w.Head)
 	if err != nil {
-		os.Remove(path)
-		n.claimWarm(e.key, "")
+		n.releaseHeadroom(need, engine.DiscardCacheFiles(path))
 		return false
 	}
 	pages := w.replayPages(links(w.Head))
 	h := *w.Head
+	size := db.Bytes()
+	var retireErr error
 	e.rw.Lock()
 	if e.db != nil {
-		e.db.Discard()
+		retireErr = e.db.Discard()
 	}
 	e.db, e.h, e.etag, e.pages = db, &h, "", pages
 	e.unverified.Store(true)
 	e.setValid(time.Time{})
 	e.behindSince.Store(0)
-	e.bytes.Store(db.Bytes())
+	n.mu.Lock()
+	n.chargeCleanup(retireErr, e.bytes.Load())
+	e.bytes.Store(size)
+	n.reserved -= need
+	n.mu.Unlock()
 	e.touch()
 	e.rw.Unlock()
 	n.writeSidecar(e)
 	n.counters.warmHits.Add(1)
-	n.claimWarm(e.key, "")
 	return true
 }
 
