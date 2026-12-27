@@ -446,3 +446,11 @@ Replacing a run of WAL pages and shrinking a database both remove old page contr
 When the replay bound forces a snapshot, the encoder's checksum before and after each changed page gives that page's contribution. Apply it once to the rolling update from the published base. The final comparison against the full image still checks for a change outside the declared WAL pages.
 
 One local dense preimage test read exactly 16 MiB in 256 calls, previously 4,096. A sparse control kept all 66 separate reads. Fourteen alternating pairs in each of six capture workloads produced identical objects. Dense captures at the replay limit used less CPU in the paired trials. Sparse timings varied and extra scratch space can increase allocations.
+
+## D54. Verify a warm attachment when ownership changes
+
+An ownership CAS identifies a writer. It cannot verify the bytes attached for stale reads. Takeover and foreground operations now share one admission check. An unverified attachment has no finite validated age. An interrupted scan keeps its hint, while a failed check quarantines the image and requires an authoritative restore. Preserve the time of the successful head check when restoring that same version. A transfer that obtained ownership and then failed to recover returns the acquired route with the error unless the authority has confirmed deletion or a different incarnation.
+
+A verified follower can already hold the exact image of a newly published snapshot. When that head has no deltas or tail, the snapshot page count supplies the missing replay accounting for the next update. Keep the resident database in this case. Other missing replay counts still need reconstruction before a write.
+
+A local follower test transferred a verified snapshot and completed the next mutation without reopening the database or fetching any object bodies. Separate checks cover damaged images, unavailable storage, cancellation and the time attached to a restored image. Data formats, recovery limits and public signatures are unchanged.

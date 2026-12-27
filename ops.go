@@ -158,21 +158,11 @@ func (n *Node) owned(ctx context.Context, e *entity, ref Ref, t0 time.Time) erro
 	if err := n.ownedHead(ctx, e, ref, t0); err != nil {
 		return err
 	}
-	h, etag := e.h, e.etag
-	if e.db != nil && e.unverified {
-		if e.db.Verify(ctx, h, nil) == nil {
-			e.unverified = false
-		} else {
-			e.discard()
-		}
+	use := imageForWrite
+	if !t0.IsZero() {
+		use = imageForRead
 	}
-	if t0.IsZero() && e.db != nil && e.pages == nil { // follower image lacks replay counts for mutation maintenance
-		n.park(e)
-	}
-	if e.db != nil {
-		return nil
-	}
-	if err := n.activateMode(ctx, e, h, etag, true, !t0.IsZero(), time.Time{}); err != nil {
+	if err := n.admitImage(ctx, e, use); err != nil {
 		return err
 	}
 	if t0.IsZero() && !n.mine(e.h) {
@@ -180,6 +170,56 @@ func (n *Node) owned(ctx context.Context, e *entity, ref Ref, t0 time.Time) erro
 		return newError(CodeRouteChanged, "the head changed during activation", nil)
 	}
 	return nil
+}
+
+type imageUse uint8
+
+const (
+	imageForRead imageUse = iota
+	imageForWrite
+	imageForClaim
+)
+
+// admitImage verifies a stale-read attachment before a foreground read, write
+// or ownership transfer can rely on it. Keep the claimed head across a
+// failed local check so the authoritative copy can replace the hint.
+func (n *Node) admitImage(ctx context.Context, e *entity, use imageUse) error {
+	h, etag, valid := e.h, e.etag, e.validMono.Load()
+	if e.db != nil && e.unverified.Load() {
+		if err := ctx.Err(); err != nil {
+			return storeError(err)
+		}
+		err := e.db.Verify(ctx, h, nil)
+		if err == nil {
+			e.unverified.Store(false)
+		} else {
+			e.quarantineWarm(ctx, err)
+			if ctx.Err() != nil {
+				return storeError(ctx.Err())
+			}
+		}
+	}
+	if use == imageForWrite && e.db != nil && e.pages == nil {
+		// A snapshot can replace the links of a follower's verified
+		// image without changing a page. Its sole entry counts the whole
+		// image, including the lock-page hole as in SnapshotFile. There
+		// are no delta or tail counts to recover for the replay budget.
+		if len(h.Deltas) == 0 && h.Tail == nil && e.db.Published() == imageOf(h) {
+			e.pages = []uint32{h.PageCount}
+		} else {
+			n.park(e)
+		}
+	}
+	if e.db != nil {
+		return nil
+	}
+	// Discard and park cleared the old attachment. On a successful
+	// replacement keep the original head check, never the finish time.
+	var checked time.Time
+	if valid > 0 {
+		checked = monoBase.Add(time.Duration(valid))
+	}
+	return n.activateMode(ctx, e, h, etag, true, use == imageForRead, checked)
 }
 
 // ownedHead is owned without the activation: the current head, owned for a
@@ -667,7 +707,7 @@ func (n *Node) attachWarm(ctx context.Context, e *entity, ref Ref) bool {
 		e.db.Discard()
 	}
 	e.db, e.h, e.etag, e.pages = db, &h, "", pages
-	e.unverified = true
+	e.unverified.Store(true)
 	e.setValid(time.Time{})
 	e.behindSince.Store(0)
 	e.bytes.Store(db.Bytes())
@@ -821,7 +861,7 @@ func (n *Node) syncFollower(ctx context.Context, e *entity, ref Ref) error {
 checkHead:
 	switch store.OutcomeOf(err) {
 	case store.NotModified:
-		if !e.unverified && oldDB != nil && oldH != nil && oldH.Incarnation == ref.Incarnation && !oldH.Deleted && oldDB.Published() == imageOf(oldH) {
+		if !e.unverified.Load() && oldDB != nil && oldH != nil && oldH.Incarnation == ref.Incarnation && !oldH.Deleted && oldDB.Published() == imageOf(oldH) {
 			e.behindSince.Store(0)
 			e.setValid(issued)
 			return nil
@@ -857,7 +897,7 @@ checkHead:
 	// Case A: data unchanged (only owner/compaction changed).
 	if oldDB != nil && oldDB.Published() == imageOf(cur) {
 		recheck := false
-		if e.unverified {
+		if e.unverified.Load() {
 			// Limit background scans separately from cold restores. While
 			// queued, leave the entity available to strong reads and writes.
 			if !n.verifyWarm.TryLock() {
@@ -865,7 +905,7 @@ checkHead:
 				held, next, at, pollErr := n.waitWarm(ctx, e, obj.ETag)
 				e.mu.Lock()
 				// Foreground work may have replaced or verified the image.
-				if e.db != oldDB || e.h != oldH || !e.unverified || e.unresolved != nil || ctx.Err() != nil {
+				if e.db != oldDB || e.h != oldH || !e.unverified.Load() || e.unresolved != nil || ctx.Err() != nil {
 					if held {
 						n.verifyWarm.Unlock()
 					}
@@ -892,7 +932,7 @@ checkHead:
 			if verifyErr != nil {
 				goto restore
 			}
-			e.unverified = false
+			e.unverified.Store(false)
 			recheck = time.Since(start) >= warmPollInterval && e.usedUnix.Load() != last
 		}
 		e.rw.Lock()
@@ -934,7 +974,7 @@ checkHead:
 			// A delta checks only changed pages. When a warm image falls
 			// behind before checksum admission, verify its base under this
 			// recovery slot or recover the complete authoritative image.
-			if e.unverified {
+			if e.unverified.Load() {
 				// A checked base remains usable across delta GET failures,
 				// without advancing its freshness.
 				if err := n.verifyResident(ctx, oldDB, oldH); err != nil {
@@ -945,7 +985,7 @@ checkHead:
 					}
 					goto restore
 				}
-				e.unverified = false
+				e.unverified.Store(false)
 			}
 			objs, done, oerr := n.objects(ctx, refs[i:], cur, &n.counters.activationBytes, false)
 			var peak uint32

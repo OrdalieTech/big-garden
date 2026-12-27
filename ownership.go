@@ -76,13 +76,17 @@ func (n *Node) Takeover(ctx context.Context, observed Route) (Route, error) {
 				continue // not committed: retry while the observed owner still holds it
 			}
 		}
-		if e.db == nil {
-			if err := n.activate(ctx, e, e.h, e.etag); err != nil {
-				if pe, ok := err.(*Error); ok && pe.Route == nil && e.h != nil { // fresh Errors only: never shared
-					pe.Route = routeOf(e.h)
+		claimed := routeOf(e.h)
+		if err := n.admitImage(ctx, e, imageForClaim); err != nil {
+			if pe, ok := err.(*Error); ok && pe.Route == nil && pe.Code != CodeNotFound && pe.Code != CodeIncarnationMismatch {
+				if e.h != nil {
+					claimed = routeOf(e.h)
 				}
-				return Route{}, err
+				copyErr := *pe
+				copyErr.Route = claimed
+				return Route{}, &copyErr
 			}
+			return Route{}, err
 		}
 		if e.h == nil || !n.mine(e.h) { // activation restarted on a newer head owned by another session
 			var r *Route

@@ -1,3 +1,11 @@
+# Release v0.8.2 (2026-12-27)
+
+Takeover verifies a warm attachment before reporting success. An interrupted or damaged attachment cannot report a finite validated age. A failure after ownership changes preserves routing information for recovery.
+
+A verified follower that already holds the exact image of a snapshot-only head can now continue writing without downloading that snapshot again. Local tests observed zero object body reads on this path. Public signatures and storage formats are unchanged. See D54.
+
+Vet, the pure Go suite, local RustFS and plain and sealed race runs passed. Under CPU contention an earlier run missed the stale-read test's 80 ms deadline. We reproduced that timing failure on both the prior release and this change. The footprint check counted 9,788 production lines against the 8,300 target, up from 9,756. The remaining footprint checks passed.
+
 # Release v0.8.1 (2026-12-27)
 
 Capture and restore group adjacent reads of old database pages, with a 64 KiB ceiling. A forced snapshot also reuses each changed page's checksum. Public calls, data formats, verification and replay limits are unchanged.

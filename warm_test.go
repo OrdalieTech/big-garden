@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -44,7 +45,7 @@ func warmNode(t *testing.T, mem store.Store, id, dir string, mod func(*Limits)) 
 }
 
 // objectGets counts the GETs of objects (not heads) in mem's journal after seq.
-func objectGets(mem *storetest.Mem, seq int) (n int) {
+func objectGets(mem faultStore, seq int) (n int) {
 	for _, a := range mem.Journal() {
 		if a.Seq > seq && a.Op == "get" && strings.Contains(a.Key, "/objects/") {
 			n++
@@ -59,7 +60,7 @@ func random(n int) []byte {
 	return b
 }
 
-func lastSeq(mem *storetest.Mem) int {
+func lastSeq(mem faultStore) int {
 	j := mem.Journal()
 	return j[len(j)-1].Seq
 }
@@ -795,6 +796,80 @@ func warmStableRow(t *testing.T, damage bool) (*storetest.Mem, *Node, *Node, Ref
 	return mem, writer, n, ref, stable
 }
 
+// A warm ReadStale hint can be present at claim time. A fresh route or
+// successful ownership CAS proves the head, not the contents of the file.
+func TestTakeoverVerifiesAttachedWarm(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		damage, offline bool
+	}{
+		{"clean", false, false}, {"restore", true, false}, {"offline", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mem, _, n, ref, stable := warmStableRow(t, tc.damage)
+			e, err := n.entity(ref.Key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer n.drop(e)
+			if !n.attachWarm(bg, e, ref) || !e.unverified.Load() {
+				t.Fatal("missing warm attachment")
+			}
+			if err = e.mu.lock(bg); err != nil {
+				t.Fatal(err)
+			}
+			err = n.fetch(bg, e, ref.Incarnation, "")
+			_, valid := e.validAge()
+			e.mu.Unlock()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if valid {
+				t.Error("unverified image reports a finite validation age")
+			}
+			before := lastSeq(mem)
+			if tc.offline {
+				mem.SetPlan(func(a storetest.Attempt) storetest.MemFault {
+					if a.Op == "get" && strings.Contains(a.Key, "/objects/") {
+						return storetest.MemFault{Body: func([]byte) []byte { return nil }}
+					}
+					return storetest.MemFault{}
+				})
+			}
+			route, err := n.Resolve(bg, ref.Key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := n.Takeover(bg, route)
+			if tc.offline {
+				if err == nil || e.db != nil {
+					t.Fatal("takeover admitted a damaged image without a replacement")
+				}
+				var pe *Error
+				if !errors.As(err, &pe) || pe.Route == nil || pe.Route.Epoch != route.Epoch+1 {
+					t.Fatalf("missing acquired route: %v", err)
+				}
+				mem.SetPlan(nil)
+				got, err = n.Takeover(bg, route)
+			}
+			if err != nil || got.Epoch != route.Epoch+1 || e.db == nil || e.unverified.Load() {
+				t.Fatalf("takeover returned without a verified image: %v %v", got, err)
+			}
+			if _, ok := e.validAge(); !ok {
+				t.Fatal("verified acquisition lost the head check")
+			}
+			if (objectGets(mem, before) > 0) != tc.damage {
+				t.Fatal("expected object reads only for damaged image")
+			}
+			var v string
+			_, err = n.Read(bg, ref, 1, func(view *View) ([]byte, error) { return nil, view.QueryRow(bg, "SELECT v FROM stable", nil, &v) })
+			if err != nil || v != stable {
+				t.Fatalf("restored %q: %v", v, err)
+			}
+		})
+	}
+}
+
 // With room for two images, a failed replacement must still quarantine a
 // known-bad base, whether verified against the head or before delta replay.
 func TestWarmCorruptRestoreFailure(t *testing.T) {
@@ -894,12 +969,12 @@ func TestWarmQueuedFollowerAdvances(t *testing.T) {
 				if a := j[len(j)-1]; a.Seq != before+1 || a.Cond == "" || a.Outcome != store.NotModified {
 					t.Fatal("expected a conditional head check while queued")
 				}
-				if _, valid := e.validAge(); valid || !e.unverified || !e.refreshing.Load() {
+				if _, valid := e.validAge(); valid || !e.unverified.Load() || !e.refreshing.Load() {
 					t.Fatal("304 admitted the unverified image or ended the refresh")
 				}
 				writeN(t, writer, ref, 0, 1)
 				read()
-				if e.refreshing.Load() || e.h.Sequence != 2 || e.unverified || (!damage && n.Stats().CatchUps != 1) {
+				if e.refreshing.Load() || e.h.Sequence != 2 || e.unverified.Load() || (!damage && n.Stats().CatchUps != 1) {
 					t.Fatal("did not publish a checked image before checksum admission")
 				}
 				var got string
@@ -1001,7 +1076,7 @@ func TestWarmFollowerDeltaRetry(t *testing.T) {
 	if _, valid := e.validAge(); valid || e.behindSince.Load() == 0 || e.h.Sequence != 1 || e.etag != "" {
 		t.Fatal("failed delta admitted a stale base")
 	}
-	if e.db != base || e.unverified {
+	if e.db != base || e.unverified.Load() {
 		t.Fatal("failed delta lost the completed base verification")
 	}
 	mem.SetPlan(nil)
@@ -1072,7 +1147,7 @@ func TestWarmActiveScanPublication(t *testing.T) {
 				before := lastSeq(mem)
 				time.Sleep(4 * time.Second)
 				synctest.Wait()
-				if e.unverified || e.refreshing.Load() || len(n.verifyWarm) != 0 {
+				if e.unverified.Load() || e.refreshing.Load() || len(n.verifyWarm) != 0 {
 					t.Fatal("verification failed to settle")
 				}
 				switch mode {
@@ -1097,5 +1172,96 @@ func TestWarmActiveScanPublication(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+// CAS runs within the commit budget even if the caller stops waiting.
+// Keep the claim and hint, but do not grant it a validation timestamp.
+func TestClaimCancelledWhileAttaching(t *testing.T) {
+	mem, _, n, ref, _ := warmStableRow(t, false)
+	e, err := n.entity(ref.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer n.drop(e)
+	if !n.attachWarm(bg, e, ref) {
+		t.Fatal("warm attachment")
+	}
+	route, err := n.Resolve(bg, ref.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(bg)
+	defer cancel()
+	mem.SetPlan(func(a storetest.Attempt) storetest.MemFault {
+		if a.Op == "cas" && a.Key == head.HeadKey(ref.Key) {
+			cancel()
+		}
+		return storetest.MemFault{}
+	})
+	_, err = n.Takeover(ctx, route)
+	var pe *Error
+	_, valid := e.validAge()
+	if !errors.As(err, &pe) || !errors.Is(err, context.Canceled) || pe.Route == nil || pe.Route.Epoch != route.Epoch+1 || valid || !e.unverified.Load() {
+		t.Fatal("canceled claim", err)
+	}
+	mem.SetPlan(nil)
+	if r, err := n.Takeover(bg, route); err != nil || r.Epoch != route.Epoch+1 || e.unverified.Load() {
+		t.Fatal(r, err)
+	}
+}
+
+func TestTakeoverWithoutReplay(t *testing.T) {
+	mem, owner, n, ref, _ := warmStableRow(t, false)
+	writeN(t, owner, ref, 0, 1)
+	readAll(t, n, ref)
+	e, err := n.entity(ref.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer n.drop(e)
+	if len(links(e.h)) < 2 {
+		t.Fatal("need replay suffix")
+	}
+	e.pages = nil // verified follower, missing the replacement link counts
+	before, db := lastSeq(mem), e.db
+	takeOver(t, n, ref.Key)
+	if e.db != db || objectGets(mem, before) > 0 {
+		t.Fatal("replay counts should only be needed at mutation")
+	}
+	writeN(t, n, ref, 1, 1)
+	if len(e.pages) != len(links(e.h)) {
+		t.Fatal("replay counts not restored")
+	}
+	wantRows(t, owner, ref, 2)
+}
+
+func TestTakeoverRestoreLost(t *testing.T) {
+	mem := storetest.NewMem()
+	writer := testNode(t, mem, "writer", nil)
+	ref, _, err := writer.Create(bg, "remove", newReq(t, "create", 1), createKV)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pause := &pauseStore{Store: mem}
+	other := testNode(t, pause, "other", nil)
+	route, err := other.Resolve(bg, ref.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pause.setHook(func(op, key, phase string) bool {
+		if op == "get" && phase == "before" && strings.Contains(key, "/objects/") {
+			pause.setHook(nil)
+			takeOver(t, writer, ref.Key)
+			if err := writer.Delete(bg, ref); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return false
+	})
+	_, err = other.Takeover(bg, route)
+	var pe *Error
+	if !errors.As(err, &pe) || pe.Code != CodeNotFound || pe.Route != nil {
+		t.Fatalf("claimed route survived deletion: %+v", pe)
 	}
 }

@@ -33,9 +33,9 @@ type entity struct {
 	db          *engine.DB
 	unresolved  *candidate
 	pages       []uint32
-	snap        *snapJob // an off-mutex snapshot in flight (D35), under mu
-	mutating    bool     // under rw: local SQLite mutation in flight
-	unverified  bool     // under mu: db attached from warm tier without full checksum scan
+	snap        *snapJob    // an off-mutex snapshot in flight (D35), under mu
+	mutating    bool        // under rw: local SQLite mutation in flight
+	unverified  atomic.Bool // a warm hint without full checksum verification, also read by serveStale
 	qmu         sync.Mutex
 	queue       []*waiter    // Updates waiting on mu that a batch may take (PROTOCOL §6 Batches)
 	used        time.Time    // last admission: cache policy only (ResidentEntities, IdleTimeout)
@@ -208,7 +208,7 @@ var monoBase = time.Now().Add(-time.Second)
 
 func (e *entity) clearLocked() {
 	e.db, e.h, e.etag, e.pages = nil, nil, "", nil
-	e.unverified = false
+	e.unverified.Store(false)
 	e.validMono.Store(0)
 	e.behindSince.Store(0)
 	e.bytes.Store(0)
@@ -224,7 +224,7 @@ func (e *entity) setValid(t time.Time) {
 
 func (e *entity) validAge() (time.Duration, bool) {
 	v := e.validMono.Load()
-	if v == 0 {
+	if v == 0 || e.unverified.Load() {
 		return 0, false
 	}
 	return max(time.Since(monoBase)-time.Duration(v), 0), true
@@ -553,7 +553,7 @@ func (n *Node) activateMode(ctx context.Context, e *entity, h *head.Head, etag s
 		e.db.Discard()
 	}
 	e.db, e.h, e.etag, e.pages = db, cur, curTag, pages
-	e.unverified = false
+	e.unverified.Store(false)
 	if !follow.IsZero() {
 		e.behindSince.Store(0)
 		if issued.IsZero() {

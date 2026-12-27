@@ -19,6 +19,11 @@ func TestWarmChecksumPacing(t *testing.T) {
 	if err := f.Truncate((2 << 20) + pageSize); err != nil {
 		t.Fatal(err)
 	}
+	canceled, stop := context.WithCancel(t.Context())
+	stop()
+	if _, err := scanImage(canceled, f, 7, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("unpaced verification ignored cancellation: %v", err)
+	}
 	plain, err := fileImage(f, 7)
 	if err != nil {
 		t.Fatal(err)

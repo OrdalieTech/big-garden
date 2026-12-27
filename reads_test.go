@@ -1318,6 +1318,7 @@ func TestFollowerTakeoverThenMutateNilPages(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	writeN(t, owner, ref, 0, 1)
 	if _, err := follower.Read(bg, ref, 1, func(v *View) ([]byte, error) { return nil, nil }); err != nil {
 		t.Fatal(err)
 	}
@@ -1328,12 +1329,29 @@ func TestFollowerTakeoverThenMutateNilPages(t *testing.T) {
 	if _, err := follower.Read(bg, ref, 1, func(v *View) ([]byte, error) { return nil, nil }); err != nil {
 		t.Fatal(err)
 	}
-	// Follower takes over and mutates via Write/Update: owned() parks and re-activates without nil head panic.
+	e, err := follower.entity(ref.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer follower.drop(e)
+	prior, before := e.db, lastSeq(st)
+	if prior == nil || e.pages != nil || len(e.h.Deltas) != 0 || e.h.Tail != nil {
+		t.Fatal("did not establish a replacement snapshot")
+	}
 	if _, err := follower.Write(bg, "k", 1, func(tx *Tx) error {
 		_, err := tx.Exec(bg, "INSERT OR REPLACE INTO kv VALUES('a', 'v2')")
 		return err
 	}); err != nil {
 		t.Fatalf("follower Write after snapshot: %v", err)
+	}
+	if gets := objectGets(st, before); gets != 0 || e.db != prior {
+		t.Fatalf("reopened verified snapshot, object GETs=%d", gets)
+	}
+	if len(e.pages) != len(links(e.h)) {
+		t.Fatal("lost replay counts")
+	}
+	if readAll(t, owner, ref)["a"] != "v2" {
+		t.Fatal("new owner did not publish update")
 	}
 }
 
