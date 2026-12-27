@@ -209,6 +209,8 @@ func TestRestoreRejects(t *testing.T) {
 		"broken checksum chain": func(r []head.Ref) { r[2].PreChecksum = r[0].PostChecksum },
 		"gap":                   func(r []head.Ref) { r[2].MinSequence++ },
 		"wrong sha":             func(r []head.Ref) { r[1].SHA256[0] ^= 1 },
+		"wrong length":          func(r []head.Ref) { r[2].Bytes++ },
+		"wrong trailer":         func(r []head.Ref) { r[2].PostChecksum ^= 1 },
 	} {
 		r := append([]head.Ref{}, refs...)
 		mod(r)
@@ -284,5 +286,110 @@ func TestCatchUpCopyRecoversBadMirror(t *testing.T) {
 	}
 	if _, err := os.Stat(m.file.Name()); !os.IsNotExist(err) {
 		t.Fatalf("bad copy remained: %v", err)
+	}
+}
+
+type compactReader struct {
+	io.ReaderAt
+	n      int64
+	cancel context.CancelFunc
+}
+
+func (r *compactReader) ReadAt(p []byte, off int64) (int, error) {
+	n, err := r.ReaderAt.ReadAt(p, off)
+	r.n += int64(n)
+	if r.cancel != nil {
+		r.cancel()
+	}
+	return n, err
+}
+
+// An inline tail followed by a file-sized delta.
+func compactSpool(t testing.TB) (*fixture, *os.File) {
+	t.Helper()
+	f := newFixture(t, 1000)
+	f.mutate(t, "CREATE TABLE t(v BLOB)")
+	f.publish(t, true)
+	f.mutate(t, "INSERT INTO t VALUES (1)")
+	f.publish(t, false)
+	f.mutate(t, "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c WHERE i < 32) INSERT INTO t SELECT randomblob(65536) FROM c")
+	f.publish(t, false)
+	spool, err := os.CreateTemp(f.dir, "delta")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { spool.Close() })
+	if _, err := spool.Write(f.objs[2]); err != nil {
+		t.Fatal(err)
+	}
+	return f, spool
+}
+
+func TestCompactPasses(t *testing.T) {
+	f, spool := compactSpool(t)
+	tail, delta := &compactReader{ReaderAt: bytes.NewReader(f.objs[1])}, &compactReader{ReaderAt: spool}
+	var out bytes.Buffer
+	got, err := Compact(bg, &out, f.head.Deltas, []io.ReaderAt{tail, delta})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, r := range []*compactReader{tail, delta} {
+		size := int64(f.head.Deltas[i].Bytes)
+		t.Logf("input %d: %d bytes read from %d", i, r.n, size)
+		if r.n > 2*size {
+			t.Errorf("input %d read more than twice", i)
+		}
+	}
+	f.head.Deltas = []head.Ref{got.Ref}
+	f.objs = [][]byte{f.objs[0], out.Bytes()}
+	f.restore(t)
+}
+
+func TestCompactCancelPreflight(t *testing.T) {
+	f, spool := compactSpool(t)
+	ctx, cancel := context.WithCancel(bg)
+	defer cancel()
+	r := &compactReader{ReaderAt: spool, cancel: cancel}
+	var out bytes.Buffer
+	_, err := Compact(ctx, &out, f.head.Deltas, []io.ReaderAt{bytes.NewReader(f.objs[1]), r})
+	t.Logf("canceled after %d bytes read from %d", r.n, len(f.objs[2]))
+	if !errors.Is(err, context.Canceled) || out.Len() != 0 || r.n > 64<<10 {
+		t.Fatalf("cancel: %v, %d bytes read, %d written", err, r.n, out.Len())
+	}
+}
+
+func TestCompactRejectsInput(t *testing.T) {
+	f, spool := compactSpool(t)
+	if err := spool.Close(); err != nil {
+		t.Fatal(err)
+	}
+	delta := f.objs[2]
+	frame := bytes.Clone(delta)
+	binary.BigEndian.PutUint32(frame[ltx.HeaderSize+ltx.PageHeaderSize:], maxFrame+1)
+	for _, tc := range []struct {
+		name string
+		r    io.ReaderAt
+	}{
+		{"closed spool", spool},
+		{"missing trailer", bytes.NewReader(delta[:len(delta)-ltx.TrailerSize])},
+		{"extra byte", bytes.NewReader(append(bytes.Clone(delta), 0))},
+		{"oversized frame", bytes.NewReader(frame)},
+	} {
+		var out bytes.Buffer
+		_, err := Compact(bg, &out, f.head.Deltas, []io.ReaderAt{bytes.NewReader(f.objs[1]), tc.r})
+		if !errors.Is(err, ErrCorrupt) || out.Len() != 0 {
+			t.Errorf("%s: %v, %d bytes written", tc.name, err, out.Len())
+		}
+	}
+}
+
+func BenchmarkCompactSpool(b *testing.B) {
+	f, spool := compactSpool(b)
+	inputs := []io.ReaderAt{bytes.NewReader(f.objs[1]), spool}
+	b.SetBytes(int64(len(f.objs[1]) + len(f.objs[2])))
+	for b.Loop() {
+		if _, err := Compact(bg, io.Discard, f.head.Deltas, inputs); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

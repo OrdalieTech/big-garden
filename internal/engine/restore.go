@@ -505,19 +505,10 @@ func apply(ctx context.Context, f *os.File, img Image, ref head.Ref, r io.Reader
 }
 
 func applyStream(ctx context.Context, f *os.File, img Image, ref head.Ref, r io.Reader, grow func(uint32) error) (Image, uint32, error) {
-	if ref.Bytes > head.MaxObjectBytes {
-		return img, 0, fmt.Errorf("%w: object of %d bytes", ErrCorrupt, ref.Bytes)
-	}
 	sg := newStreamGuard(r, ref.Bytes)
-	dec := ltx.NewDecoder(sg)
-	dec.SetRetainPageIndex(false)
-	if err := dec.DecodeHeader(); err != nil {
+	dec, err := decodeHeader(sg, ref)
+	if err != nil {
 		return img, 0, sg.classify(err)
-	}
-	if hd := dec.Header(); hd.NoChecksum() || hd.PageSize != pageSize || hd.Commit == 0 || hd.Commit > head.MaxPages ||
-		uint64(hd.MinTXID) != ref.MinSequence || uint64(hd.MaxTXID) != ref.MaxSequence ||
-		head.Checksum(hd.PreApplyChecksum) != ref.PreChecksum {
-		return img, 0, fmt.Errorf("%w: LTX header %+v does not match its reference", ErrCorrupt, hd)
 	}
 	// Request space for growth before writing even the first frame.
 	// An intermediate link can be larger than the published head.
@@ -651,7 +642,7 @@ type streamGuard struct {
 
 func newStreamGuard(r io.Reader, limit uint64) *streamGuard {
 	sg := &streamGuard{h: sha256.New(), limit: int64(limit), frame: -1}
-	sg.br = bufio.NewReaderSize(&guardSrc{r: r, sg: sg}, 64<<10)
+	sg.br = bufio.NewReaderSize(&guardSrc{r: r, sg: sg}, int(min(limit, 64<<10)))
 	return sg
 }
 
@@ -763,14 +754,41 @@ func objectReader(r io.ReaderAt, n int64) io.Reader {
 	return src
 }
 
-// openObject verifies r against ref (checkObject), then decodes its LTX
-// header and checks it against ref. Callers only stream the pages, so the
-// decoder does not retain the page index (Close still validates it).
+// Allow one byte beyond the reference so an overlong spool cannot pass.
+func spoolGuard(r io.ReaderAt, n uint64) *streamGuard {
+	return newStreamGuard(io.NewSectionReader(r, 0, int64(n)+1), n)
+}
+
+// openObject verifies every frame boundary, length and SHA-256 before
+// opening a decoder for a caller that can modify the database in place.
 func openObject(r io.ReaderAt, ref head.Ref) (*ltx.Decoder, error) {
-	if err := checkObject(r, ref); err != nil {
-		return nil, err
+	if ref.Bytes > head.MaxObjectBytes {
+		return nil, fmt.Errorf("%w: object of %d bytes", ErrCorrupt, ref.Bytes)
 	}
-	dec := ltx.NewDecoder(objectReader(r, int64(ref.Bytes)))
+	sg := spoolGuard(r, ref.Bytes)
+	for i := -1; ; i++ {
+		size, err := frameSize(sg.br, i)
+		if err == nil {
+			_, err = sg.br.Discard(size)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrCorrupt, err)
+		}
+		if size == ltx.PageHeaderSize {
+			break
+		}
+	}
+	if err := sg.verify(ref); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrCorrupt, err)
+	}
+	return decodeHeader(objectReader(r, int64(ref.Bytes)), ref)
+}
+
+func decodeHeader(r io.Reader, ref head.Ref) (*ltx.Decoder, error) {
+	if ref.Bytes > head.MaxObjectBytes {
+		return nil, fmt.Errorf("%w: object of %d bytes", ErrCorrupt, ref.Bytes)
+	}
+	dec := ltx.NewDecoder(r)
 	dec.SetRetainPageIndex(false)
 	if err := dec.DecodeHeader(); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrCorrupt, err)
@@ -781,42 +799,6 @@ func openObject(r io.ReaderAt, ref head.Ref) (*ltx.Decoder, error) {
 		return nil, fmt.Errorf("%w: LTX header %+v does not match its reference", ErrCorrupt, hd)
 	}
 	return dec, nil
-}
-
-// checkObject verifies r's exact length and SHA-256 against ref and bounds
-// every page frame's declared size, in one streaming pass that allocates
-// nothing proportional to declared sizes.
-func checkObject(r io.ReaderAt, ref head.Ref) error {
-	if ref.Bytes > head.MaxObjectBytes {
-		return fmt.Errorf("%w: object of %d bytes", ErrCorrupt, ref.Bytes)
-	}
-	hw := hashWriter{w: io.Discard, h: sha256.New()}
-	br := bufio.NewReader(io.TeeReader(objectReader(r, int64(ref.Bytes)+1), &hw))
-	err := frames(br)
-	if err == nil {
-		_, err = io.Copy(io.Discard, br)
-	}
-	if err != nil {
-		return fmt.Errorf("%w: %v", ErrCorrupt, err)
-	}
-	if uint64(hw.n) != ref.Bytes || !bytes.Equal(hw.h.Sum(nil), ref.SHA256[:]) {
-		return fmt.Errorf("%w: object length or SHA-256 differs from its reference", ErrCorrupt)
-	}
-	return nil
-}
-
-// frames walks the header and page frames of an LTX v3 stream, requiring
-// block-format frames whose sizes are within maxFrame.
-func frames(br *bufio.Reader) error {
-	for i := -1; ; i++ {
-		size, err := frameSize(br, i)
-		if err != nil {
-			return err
-		}
-		if _, err := br.Discard(size); err != nil || size == ltx.PageHeaderSize {
-			return err
-		}
-	}
 }
 
 // Compact merges a contiguous run of objects into one with the pinned ltx
@@ -836,7 +818,9 @@ func Compact(ctx context.Context, w io.Writer, refs []head.Ref, objs []io.Reader
 		if i > 0 && (ref.MinSequence != refs[i-1].MaxSequence+1 || ref.PreChecksum != refs[i-1].PostChecksum) {
 			return Object{}, fmt.Errorf("%w: objects %d and %d are not a chain", ErrCorrupt, i-1, i)
 		}
-		dec, err := openObject(objs[i], ref)
+		// Check frame bounds and SHA-256 as we count pages.
+		sg := spoolGuard(objs[i], ref.Bytes)
+		dec, err := decodeHeader(sg, ref)
 		if err != nil {
 			return Object{}, err
 		}
@@ -847,14 +831,14 @@ func Compact(ctx context.Context, w io.Writer, refs []head.Ref, objs []io.Reader
 			if err == io.EOF {
 				break
 			}
-			if err == nil {
-				err = ctx.Err()
-			}
-			if err == nil && ph.Pgno > dec.Header().Commit {
-				err = fmt.Errorf("%w: page %d beyond commit", ErrCorrupt, ph.Pgno)
-			}
 			if err != nil {
+				return Object{}, fmt.Errorf("%w: %v", ErrCorrupt, err)
+			}
+			if err := ctx.Err(); err != nil {
 				return Object{}, err
+			}
+			if ph.Pgno > dec.Header().Commit {
+				return Object{}, fmt.Errorf("%w: page %d beyond commit", ErrCorrupt, ph.Pgno)
 			}
 			if w := int(ph.Pgno / 64); w >= len(used) {
 				used = append(used, make([]uint64, w+1-len(used))...)
@@ -862,6 +846,9 @@ func Compact(ctx context.Context, w io.Writer, refs []head.Ref, objs []io.Reader
 			used[ph.Pgno/64] |= 1 << (ph.Pgno % 64)
 		}
 		if err := dec.Close(); err != nil {
+			return Object{}, fmt.Errorf("%w: %v", ErrCorrupt, err)
+		}
+		if err := sg.verify(ref); err != nil {
 			return Object{}, fmt.Errorf("%w: %v", ErrCorrupt, err)
 		}
 		if head.Checksum(dec.Trailer().PostApplyChecksum) != ref.PostChecksum {

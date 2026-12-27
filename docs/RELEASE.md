@@ -1,3 +1,9 @@
+# Patch v0.7.6 (2026-12-27)
+
+Compaction checks frame bounds and hashes the local inputs as it counts pages. This removes one of three complete local reads per input. The compactor still starts only after all inputs pass verification. In-place restore keeps its full preflight.
+
+The inline and disk tests count logical bytes. Timing ranges overlap on local disk. Vet, pure Go tests, local RustFS, plain and sealed race tests passed. The existing production code budget remains exceeded (9,725 lines against 8,300, previously 9,734). See D49.
+
 # Patch v0.7.5 (2026-12-27)
 
 A follower now retires a resident image as soon as its checksum fails, before fetching a replacement. Previously a stale read could still see the rejected bytes during a slow or unsuccessful restore. Local files that passed verification can still serve during recovery. The contract for reads admitted before the background check completes is unchanged.
