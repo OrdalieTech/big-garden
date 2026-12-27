@@ -400,3 +400,11 @@ D43 checks the head while queued. Reads can also arrive during the checksum itse
 Release checksum admission first. Charge both storage admission and the conditional read against the existing attempt timeout. Use the verified image as the base for ordinary follower reconciliation. A failed poll never extends freshness past the previously confirmed check. Short scans and idle images add no request.
 
 `TestWarmActiveScanPublication` covers an idle scan, a conditional 304, a publication during verification and exhausted storage admission. The last case caught an unbounded wait in an initial implementation. The shared bounded poll adds 11 production lines over 0.7.3, bringing the existing overrun to 9,730 lines against 8,300. The additional state is confined to the call stack. There is no new worker, option, storage format or exported API.
+
+## D48. Retire a failed resident image before recovery
+
+Background verification may run while stale reads use a resident file. Once that check finds an error, a following restore may be slow, fail or be canceled. Waiting until the replacement arrives leaves stale and grouped readers able to start on an image already known to be invalid.
+
+After releasing the admission slot, discard the rejected image under the existing entity and reader locks. This allows admitted readers to drain, removes the failed file and sidecar, and blocks further use of that image even if the request was canceled after detecting damage. Cancellation of the check itself is inconclusive and leaves the image eligible for verification. A separate failure fetching or applying a delta to a verified base keeps the normal stale path.
+
+`TestWarmCorruptRestoreFailure` flips a byte outside the metadata, blocks the snapshot GET and then fails it. With zero and one intervening delta the old implementation returned altered content. The new implementation refuses the rejected image and reads the correct data after recovery. No new format, worker, option or public API. The change adds four production lines.

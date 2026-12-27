@@ -1,3 +1,9 @@
+# Patch v0.7.5 (2026-12-27)
+
+A follower now retires a resident image as soon as its checksum fails, before fetching a replacement. Previously a stale read could still see the rejected bytes during a slow or unsuccessful restore. Local files that passed verification can still serve during recovery. The contract for reads admitted before the background check completes is unchanged.
+
+Fault injection reproduced incorrect results with an unchanged head and with one subsequent delta. Both paths now reject stale and grouped reads of the failed image and recover the authoritative rows once storage returns. Vet, pure Go tests, local RustFS, plain and sealed race tests passed. The production code budget remains exceeded (9,734 lines against 8,300, previously 9,730). See D48.
+
 # Patch v0.7.4 (2026-12-27)
 
 A follower now checks the head once when a successful resident checksum took at least five seconds and reads continued during the scan. Verification admission is released before the conditional request. Both admission to storage and the request share the existing attempt timeout. Idle and short scans incur no additional storage calls.

@@ -756,46 +756,115 @@ func TestWarmVerificationBound(t *testing.T) {
 	}
 }
 
+func warmStableRow(t *testing.T, damage bool) (*storetest.Mem, *Node, *Node, Ref, string) {
+	t.Helper()
+	const stable = "unchanged base row"
+	mem, dir := storetest.NewMem(), t.TempDir()
+	writer := testNode(t, mem, "writer", nil)
+	ref, _, err := writer.Create(bg, "queued", newReq(t, "create", 1), func(tx *Tx) ([]byte, error) {
+		if _, err := createKV(tx); err != nil {
+			return nil, err
+		}
+		if _, err := tx.Exec(bg, "CREATE TABLE stable(v TEXT)"); err != nil {
+			return nil, err
+		}
+		_, err := tx.Exec(bg, "INSERT INTO stable VALUES (?)", stable)
+		return nil, err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader := warmNode(t, mem, "reader", dir, nil)
+	readAll(t, reader, ref)
+	if err := reader.Close(bg); err != nil {
+		t.Fatal(err)
+	}
+	if damage {
+		// The next delta never touches this table.
+		path := filepath.Join(reader.warmDir, filepath.Base(head.EntityDir(ref.Key))+".db")
+		raw, err := os.ReadFile(path)
+		if err != nil || bytes.Count(raw, []byte(stable)) != 1 {
+			t.Fatalf("warm fixture: %v", err)
+		}
+		raw[bytes.Index(raw, []byte(stable))] ^= 1
+		if err := os.WriteFile(path, raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	n := warmNode(t, mem, "reader", dir, func(l *Limits) { l.Recoveries = 1 })
+	return mem, writer, n, ref, stable
+}
+
+// With room for two images, a failed replacement must still quarantine a
+// known-bad base, whether verified against the head or before delta replay.
+func TestWarmCorruptRestoreFailure(t *testing.T) {
+	for _, deltas := range []int{0, 1} {
+		t.Run(fmt.Sprintf("deltas=%d", deltas), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				mem, writer, n, ref, stable := warmStableRow(t, true)
+				writeN(t, writer, ref, 0, deltas)
+				before := lastSeq(mem)
+				gate := make(chan struct{})
+				mem.SetPlan(func(at storetest.Attempt) storetest.MemFault {
+					if at.Op == "get" && strings.Contains(at.Key, "/objects/") {
+						return storetest.MemFault{Hold: gate, Body: func([]byte) []byte { return nil }}
+					}
+					return storetest.MemFault{}
+				})
+				var got string
+				read := func() (Result, error) {
+					return n.ReadStale(bg, ref, 1, time.Hour, func(v *View) ([]byte, error) {
+						return nil, v.QueryRow(bg, "SELECT v FROM stable", nil, &got)
+					})
+				}
+				// Attach the hint, starting the background check.
+				if _, err := n.ReadStale(bg, ref, 1, time.Hour, text("SELECT 'ready'")); err != nil {
+					t.Fatal(err)
+				}
+				synctest.Wait()
+				if objectGets(mem, before) == 0 {
+					close(gate)
+					t.Fatal("expected a cold restore")
+				}
+				// The replacement is still blocked. A federated reader must not
+				// enter the callback with the damaged member.
+				entered := false
+				_, setErr := n.ReadSet(bg, map[string]Member{"base": {ref, 1}}, time.Hour, func(*View) ([]byte, error) { entered = true; return nil, nil })
+				close(gate)
+				synctest.Wait()
+				if entered {
+					t.Fatal("read set served damaged row during cold restore")
+				}
+				wantCode(t, setErr, CodeUnavailable)
+				got = ""
+				_, err := read()
+				if got != "" {
+					t.Fatalf("served %q after checksum failure", got)
+				}
+				wantCode(t, err, CodeUnavailable)
+				synctest.Wait()
+
+				mem.SetPlan(nil)
+				time.Sleep(2 * time.Second) // expire refresh backoff
+				_, err = read()             // trigger cold activation
+				wantCode(t, err, CodeUnavailable)
+				synctest.Wait()
+				res, err := read()
+				if err != nil || got != stable || res.Version.Sequence != uint64(1+deltas) {
+					t.Fatalf("recovered row = %q, version %v, %v", got, res.Version, err)
+				}
+			})
+		})
+	}
+}
+
 // A different entity owns the only scan slot through both a 304 and a
 // publication. No caller retries or foreground reads drive the catch-up.
 func TestWarmQueuedFollowerAdvances(t *testing.T) {
 	for _, damage := range []bool{false, true} {
 		t.Run(fmt.Sprintf("damage=%v", damage), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				const stable = "unchanged base row"
-				mem, dir := storetest.NewMem(), t.TempDir()
-				writer := testNode(t, mem, "writer", nil)
-				ref, _, err := writer.Create(bg, "queued", newReq(t, "create", 1), func(tx *Tx) ([]byte, error) {
-					if _, err := createKV(tx); err != nil {
-						return nil, err
-					}
-					if _, err := tx.Exec(bg, "CREATE TABLE stable(v TEXT)"); err != nil {
-						return nil, err
-					}
-					_, err := tx.Exec(bg, "INSERT INTO stable VALUES (?)", stable)
-					return nil, err
-				})
-				if err != nil {
-					t.Fatal(err)
-				}
-				reader := warmNode(t, mem, "reader", dir, nil)
-				readAll(t, reader, ref)
-				if err := reader.Close(bg); err != nil {
-					t.Fatal(err)
-				}
-				if damage {
-					// The next delta never touches this table.
-					path := filepath.Join(reader.warmDir, filepath.Base(head.EntityDir(ref.Key))+".db")
-					raw, err := os.ReadFile(path)
-					if err != nil || bytes.Count(raw, []byte(stable)) != 1 {
-						t.Fatalf("warm fixture: %v", err)
-					}
-					raw[bytes.Index(raw, []byte(stable))] ^= 1
-					if err := os.WriteFile(path, raw, 0600); err != nil {
-						t.Fatal(err)
-					}
-				}
-				n := warmNode(t, mem, "reader", dir, func(l *Limits) { l.Recoveries = 1 })
+				mem, writer, n, ref, stable := warmStableRow(t, damage)
 				n.verifyWarm.Lock()
 				e, err := n.entity(ref.Key)
 				if err != nil {

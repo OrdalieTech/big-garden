@@ -800,6 +800,15 @@ func (n *Node) verifyResident(ctx context.Context, db *engine.DB, h *head.Head) 
 	return db.Verify(ctx, h, pace)
 }
 
+// A failed check must stop new stale reads before recovery can block or
+// fail. Cancellation alone says nothing about a reusable warm file. Caller
+// holds e.mu and has released the scan or recovery slot.
+func (e *entity) quarantineWarm(ctx context.Context, err error) {
+	if err != nil && !errors.Is(err, ctx.Err()) {
+		e.discard()
+	}
+}
+
 // syncFollower revalidates e's head and catches its local file up to cur
 // while keeping e.rw unlocked during all S3 downloads and cold restores so
 // concurrent ReadStale callers never wait on S3. Caller holds e.mu.
@@ -847,7 +856,7 @@ checkHead:
 	}
 	// Case A: data unchanged (only owner/compaction changed).
 	if oldDB != nil && oldDB.Published() == imageOf(cur) {
-		verified, recheck := true, false
+		recheck := false
 		if e.unverified {
 			// Limit background scans separately from cold restores. While
 			// queued, leave the entity available to strong reads and writes.
@@ -876,35 +885,33 @@ checkHead:
 			start, last := time.Now(), e.usedUnix.Load()
 			verifyErr := n.verifyResident(ctx, oldDB, cur)
 			n.verifyWarm.Unlock()
-			recheck = time.Since(start) >= warmPollInterval && e.usedUnix.Load() != last
+			e.quarantineWarm(ctx, verifyErr)
 			if ctx.Err() != nil {
 				return storeError(ctx.Err())
 			}
-			if verifyErr == nil {
-				e.unverified = false
-			} else {
-				verified = false
+			if verifyErr != nil {
+				goto restore
 			}
+			e.unverified = false
+			recheck = time.Since(start) >= warmPollInterval && e.usedUnix.Load() != last
 		}
-		if verified {
-			e.rw.Lock()
-			if oldH != nil && !slices.Equal(links(oldH), links(cur)) {
-				e.pages = nil
-			}
-			e.h, e.etag = cur, obj.ETag
-			e.behindSince.Store(0)
-			e.setValid(issued)
-			e.rw.Unlock()
-			n.writeSidecar(e)
-			if recheck {
-				// Reads during a long scan missed queue polling. Check once
-				// with the verified base. e.unverified is now false.
-				oldH, issued = cur, time.Now()
-				obj, err = n.pollWarm(ctx, e, obj.ETag)
-				goto checkHead
-			}
-			return nil
+		e.rw.Lock()
+		if oldH != nil && !slices.Equal(links(oldH), links(cur)) {
+			e.pages = nil
 		}
+		e.h, e.etag = cur, obj.ETag
+		e.behindSince.Store(0)
+		e.setValid(issued)
+		e.rw.Unlock()
+		n.writeSidecar(e)
+		if recheck {
+			// Reads during a long scan missed queue polling. Check once
+			// with the verified base. e.unverified is now false.
+			oldH, issued = cur, time.Now()
+			obj, err = n.pollWarm(ctx, e, obj.ETag)
+			goto checkHead
+		}
+		return nil
 	}
 	if oldDB != nil {
 		e.behindSince.CompareAndSwap(0, time.Now().UnixNano())
@@ -926,15 +933,16 @@ checkHead:
 			// behind before checksum admission, verify its base under this
 			// recovery slot or recover the complete authoritative image.
 			if e.unverified {
+				// A checked base remains usable across delta GET failures,
+				// without advancing its freshness.
 				if err := n.verifyResident(ctx, oldDB, oldH); err != nil {
 					<-n.recoveries
+					e.quarantineWarm(ctx, err)
 					if ctx.Err() != nil {
 						return storeError(ctx.Err())
 					}
 					goto restore
 				}
-				// The base passed its full check. Keep it verified across
-				// delta GET failures without advancing its freshness.
 				e.unverified = false
 			}
 			objs, done, oerr := n.objects(ctx, refs[i:], cur, &n.counters.activationBytes, false)
