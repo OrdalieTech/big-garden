@@ -207,11 +207,15 @@ func (e *entity) clear() {
 var monoBase = time.Now().Add(-time.Second)
 
 func (e *entity) clearLocked() {
+	e.clearLocalLocked()
+	e.bytes.Store(0)
+}
+
+func (e *entity) clearLocalLocked() {
 	e.db, e.h, e.etag, e.pages = nil, nil, "", nil
 	e.unverified.Store(false)
 	e.validMono.Store(0)
 	e.behindSince.Store(0)
-	e.bytes.Store(0)
 }
 
 func (e *entity) setValid(t time.Time) {
@@ -544,14 +548,13 @@ func (n *Node) activate(ctx context.Context, e *entity, h *head.Head, etag strin
 // A follower passes the start time of its head check. Other callers
 // already validated ownership and only advance that time on a new head.
 func (n *Node) activateMode(ctx context.Context, e *entity, h *head.Head, etag string, tryWarm, forRead bool, follow time.Time) error {
+	oldBytes := e.bytes.Load()
 	db, cur, curTag, issued, pages, err := n.restoreNew(ctx, e, h, etag, tryWarm, forRead)
 	if err != nil {
 		return err
 	}
 	e.rw.Lock()
-	if e.db != nil {
-		e.db.Discard()
-	}
+	old := e.db
 	e.db, e.h, e.etag, e.pages = db, cur, curTag, pages
 	e.unverified.Store(false)
 	if !follow.IsZero() {
@@ -563,10 +566,29 @@ func (n *Node) activateMode(ctx context.Context, e *entity, h *head.Head, etag s
 	} else if curTag != etag {
 		e.setValid(issued)
 	}
-	e.bytes.Store(db.Bytes())
 	e.rw.Unlock()
+	n.retireActivation(e, old, oldBytes)
 	n.writeSidecar(e)
 	return nil
+}
+
+// e.mu is held and the swap has drained readers of old. Keep both
+// images charged until discard finishes, then account for any residue.
+func (n *Node) retireActivation(e *entity, old *engine.DB, oldBytes int64) {
+	var err error
+	if old != nil {
+		err = old.Discard()
+	}
+	var size int64
+	if e.db != nil {
+		size = e.db.Bytes()
+	}
+	if err != nil {
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		n.chargeCleanup(err, oldBytes)
+	}
+	e.bytes.Store(size)
 }
 
 // restoreNew builds a verified *engine.DB for h (or a newer head if an object
@@ -590,7 +612,11 @@ func (n *Node) restoreNew(ctx context.Context, e *entity, h *head.Head, etag str
 		if n.fitFor(e, need, true) {
 			reserved = true
 		} else {
-			e.discard()
+			e.rw.Lock()
+			old := e.db
+			e.clearLocalLocked()
+			e.rw.Unlock()
+			n.retireActivation(e, old, e.bytes.Load())
 			tryWarm = true
 		}
 	}

@@ -454,3 +454,11 @@ An ownership CAS identifies a writer. It cannot verify the bytes attached for st
 A verified follower can already hold the exact image of a newly published snapshot. When that head has no deltas or tail, the snapshot page count supplies the missing replay accounting for the next update. Keep the resident database in this case. Other missing replay counts still need reconstruction before a write.
 
 A local follower test transferred a verified snapshot and completed the next mutation without reopening the database or fetching any object bodies. Separate checks cover damaged images, unavailable storage, cancellation and the time attached to a restored image. Data formats, recovery limits and public signatures are unchanged.
+
+## D55. Retire a replaced database outside the reader gate
+
+Activation already prepares and verifies a replacement before the swap when both images fit. Under the exclusive reader gate, drain readers of the old handle and install the new one. Release the gate before closing and removing the detached database. The activating operation still serializes subsequent changes. Readers see the same verified image without waiting for SQLite shutdown or file removal.
+
+Keep both charges until retirement completes. Under the capacity mutex move failed cleanup into the existing retryable residue accounting before releasing the retired charge. If the images cannot coexist, detach the old database before retirement and reserve new space only after accounting for the result. This path still requires a cold restore.
+
+A local test blocked an old SQLite virtual table's disconnect callback. A read of the replacement previously exceeded a 500 ms deadline. With the new ordering the read finished while the callback was still blocked. Separate unlink-failure checks cover both capacity cases. These checks isolate the swap and make no prediction about restore latency. Storage, limits and public contracts are unchanged.

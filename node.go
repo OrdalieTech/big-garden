@@ -852,8 +852,8 @@ func (n *Node) unreserve(e *entity) { n.unreserveFor(e, n.buildBytes(), false) }
 
 func (n *Node) unreserveFor(e *entity, need int64, restored bool) {
 	n.mu.Lock()
-	// Transfer the reservation to the busy entity until activateMode
-	// drains readers of its predecessor and records just the live size.
+	// Keep the restored image and its predecessor charged to the busy
+	// entity until activateMode finishes retiring the predecessor.
 	if restored {
 		e.bytes.Add(need)
 	}

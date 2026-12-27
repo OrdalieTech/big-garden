@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -18,6 +19,8 @@ import (
 	"github.com/OrdalieTech/big-garden/internal/store"
 	"github.com/OrdalieTech/big-garden/internal/storetest"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"modernc.org/sqlite"
+	"modernc.org/sqlite/vtab"
 )
 
 // headGets counts the GETs of key's head in st's journal from entry from on.
@@ -1305,6 +1308,214 @@ func TestReadStaleReplaceShedsIdleSiblingToStayAvailable(t *testing.T) {
 		time.Sleep(25 * time.Millisecond)
 	}
 	t.Fatal("follower did not switch to inc2 after download completed")
+}
+
+// A LIMIT 0 query connects the table without opening a cursor. Block only
+// the disconnect of the old follower's connection.
+type retireGateModule struct{ next func() }
+
+func (m *retireGateModule) Create(c vtab.Context, args []string) (vtab.Table, error) {
+	return m.Connect(c, args)
+}
+
+func (m *retireGateModule) Connect(c vtab.Context, _ []string) (vtab.Table, error) {
+	return retireGateTable{m.next}, c.Declare("CREATE TABLE x(value)")
+}
+
+type retireGateTable struct{ disconnect func() }
+
+func (retireGateTable) BestIndex(*vtab.IndexInfo) error { return nil }
+func (retireGateTable) Open() (vtab.Cursor, error)      { return nil, errors.New("unexpected cursor") }
+func (retireGateTable) Destroy() error                  { return nil }
+func (t retireGateTable) Disconnect() error {
+	if t.disconnect != nil {
+		t.disconnect()
+	}
+	return nil
+}
+
+func TestReadStaleDuringReplacementRetirement(t *testing.T) {
+	mem := storetest.NewMem()
+	openNode := func(id string, module *retireGateModule) *Node {
+		t.Helper()
+		cfg, err := (Config{S3: s3.New(s3.Options{}), Bucket: "b", Prefix: "p", NodeID: id, CacheDir: t.TempDir(), Key: testKey(),
+			Extend: func(d *sqlite.Driver) error { return d.RegisterModule("retire_gate", module) }}).validate()
+		if err != nil {
+			t.Fatal(err)
+		}
+		n, err := open(bg, cfg, mem)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { n.Close(bg) })
+		return n
+	}
+	writer, mod := openNode("writer", &retireGateModule{}), &retireGateModule{}
+	follower := openNode("follower", mod)
+	ref, _, err := writer.Create(bg, "k", newReq(t, "old", 1), func(tx *Tx) ([]byte, error) {
+		_, err := tx.Exec(bg, "CREATE VIRTUAL TABLE gate USING retire_gate")
+		return nil, err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := follower.Read(bg, ref, 1, func(*View) ([]byte, error) { return nil, nil }); err != nil {
+		t.Fatal(err)
+	}
+	entered, release := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	mod.next = func() {
+		close(entered)
+		<-release
+	}
+	if _, err := follower.ReadStale(bg, ref, 1, time.Hour, func(v *View) ([]byte, error) {
+		return nil, v.Query(bg, "SELECT value FROM gate LIMIT 0", nil, func(r *sql.Rows) error {
+			for r.Next() {
+				return errors.New("unexpected row")
+			}
+			return r.Err()
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mod.next = nil
+
+	e, err := follower.entity(ref.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer follower.drop(e)
+	oldBytes, oldPath := e.bytes.Load(), e.db.Path()
+	residue, blocker := blockRetirementUnlink(t, oldPath)
+	if err := writer.Remove(bg, ref.Key); err != nil {
+		t.Fatal(err)
+	}
+	next, _, err := writer.Create(bg, ref.Key, newReq(t, "new", 1), createKV)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := follower.current(bg, next.Key, next.Incarnation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		done <- follower.syncFollower(bg, e, next)
+	}()
+	select {
+	case <-entered:
+	case err := <-done:
+		t.Fatalf("replacement finished without retiring the old reader: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("replacement never reached retirement")
+	}
+	charged := oldBytes + follower.activationBytes(h)
+	if got := follower.Stats().CacheBytes; got != charged {
+		t.Fatalf("cache bytes during retirement = %d, want %d", got, charged)
+	}
+	need := follower.cfg.Limits.CacheBytes - charged + 1
+	if _, ok := follower.reserveHeadroom(nil, need); ok {
+		follower.releaseHeadroom(need, nil)
+		t.Fatal("cache admitted a reservation that encroaches on retirement")
+	}
+	ctx, cancel := context.WithTimeout(bg, 500*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	out, err := follower.ReadStale(ctx, next, 1, time.Hour, func(v *View) ([]byte, error) {
+		var count int64
+		return nil, v.QueryRow(ctx, "SELECT count(*) FROM kv", nil, &count)
+	})
+	if err != nil || out.Version != (Version{next.Incarnation, h.Sequence}) || out.Syncing {
+		t.Fatalf("read of replacement while old disconnect is blocked = %+v, %v", out, err)
+	}
+	t.Logf("read of replacement while old disconnect was blocked took %v", time.Since(start))
+
+	unblock()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	liveBytes := e.bytes.Load()
+	if got := follower.Stats().CacheBytes; got != liveBytes+oldBytes {
+		t.Fatalf("cache bytes with cleanup residue = %d, want %d", got, liveBytes+oldBytes)
+	}
+	if err := os.Remove(blocker); err != nil {
+		t.Fatal(err)
+	}
+	follower.mu.Lock()
+	follower.retryCleanup()
+	follower.mu.Unlock()
+	if got := follower.Stats().CacheBytes; got != liveBytes {
+		t.Fatalf("cache bytes after residue cleanup = %d, want %d", got, liveBytes)
+	}
+	if _, err := os.Stat(residue); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("retirement residue still exists: %v", err)
+	}
+}
+
+// A nonempty directory makes removal fail even when the process can
+// delete any regular file.
+func blockRetirementUnlink(t *testing.T, path string) (residue, blocker string) {
+	t.Helper()
+	residue = path + ".warm.tmp"
+	if err := os.Mkdir(residue, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	blocker = filepath.Join(residue, "blocker")
+	if err := os.WriteFile(blocker, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return residue, blocker
+}
+
+func TestReplacementWithoutRoomKeepsCleanupCharged(t *testing.T) {
+	mem := storetest.NewMem()
+	writer, follower := testNode(t, mem, "writer", nil), testNode(t, mem, "follower", nil)
+	ref, _, err := writer.Create(bg, "k", newReq(t, "old", 1), createKV)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := follower.Read(bg, ref, 1, func(*View) ([]byte, error) { return nil, nil }); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Remove(bg, ref.Key); err != nil {
+		t.Fatal(err)
+	}
+	next, _, err := writer.Create(bg, ref.Key, newReq(t, "new", 1), createKV)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := follower.current(bg, next.Key, next.Incarnation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, err := follower.entity(ref.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.mu.Lock()
+	defer follower.leave(e)
+	oldBytes := e.bytes.Load()
+	_, blocker := blockRetirementUnlink(t, e.db.Path())
+	follower.cfg.Limits.CacheBytes = follower.activationBytes(h) // exactly one activation fits
+
+	ctx, cancel := context.WithTimeout(bg, 100*time.Millisecond)
+	defer cancel()
+	wantCode(t, follower.syncFollower(ctx, e, next), CodeCapacity)
+	if got := follower.Stats().CacheBytes; got != oldBytes || e.db != nil {
+		t.Fatalf("retirement left cache bytes %d and resident DB %t, want %d bytes of residue", got, e.db != nil, oldBytes)
+	}
+	if err := os.Remove(blocker); err != nil {
+		t.Fatal(err)
+	}
+	if err := follower.syncFollower(bg, e, next); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := follower.Stats().CacheBytes, e.bytes.Load(); got != want || e.db == nil {
+		t.Fatalf("retry left cache bytes %d and resident DB %t, want %d bytes of live DB", got, e.db != nil, want)
+	}
 }
 
 // TestFollowerTakeoverThenMutateNilPages verifies that a follower whose e.pages

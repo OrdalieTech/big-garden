@@ -1,3 +1,9 @@
+# Release v0.8.3 (2026-12-27)
+
+Readers can use a verified replacement while the previous SQLite database closes. Both database images remain charged to the cache until cleanup completes. Failed removal keeps a retryable charge, including when there was room for only one image. Public signatures and storage formats are unchanged. See D55.
+
+A regression test held the old SQLite disconnect callback open. The read previously missed a 500 ms deadline and now completes before disconnect resumes. Vet, pure Go, local RustFS and plain and sealed race suites passed. The footprint check counted 9,810 production lines against the 8,300 target, up from 9,788. The remaining footprint checks passed.
+
 # Release v0.8.2 (2026-12-27)
 
 Takeover verifies a warm attachment before reporting success. An interrupted or damaged attachment cannot report a finite validated age. A failure after ownership changes preserves routing information for recovery.
