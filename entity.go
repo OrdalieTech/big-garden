@@ -538,11 +538,13 @@ func opOf(c *candidate) MutationID {
 // activate restores exactly h into a new cache file (PROTOCOL §4), restarting
 // with the current head if an object vanished or changed under it.
 func (n *Node) activate(ctx context.Context, e *entity, h *head.Head, etag string) error {
-	return n.activateMode(ctx, e, h, etag, false)
+	return n.activateMode(ctx, e, h, etag, true, false, time.Time{})
 }
 
-func (n *Node) activateMode(ctx context.Context, e *entity, h *head.Head, etag string, forRead bool) error {
-	db, cur, curTag, curIssued, pages, err := n.restoreNew(ctx, e, h, etag, true, forRead)
+// A follower passes the start time of its head check. Other callers
+// already validated ownership and only advance that time on a new head.
+func (n *Node) activateMode(ctx context.Context, e *entity, h *head.Head, etag string, tryWarm, forRead bool, follow time.Time) error {
+	db, cur, curTag, issued, pages, err := n.restoreNew(ctx, e, h, etag, tryWarm, forRead)
 	if err != nil {
 		return err
 	}
@@ -552,8 +554,14 @@ func (n *Node) activateMode(ctx context.Context, e *entity, h *head.Head, etag s
 	}
 	e.db, e.h, e.etag, e.pages = db, cur, curTag, pages
 	e.unverified = false
-	if curTag != etag {
-		e.setValid(curIssued)
+	if !follow.IsZero() {
+		e.behindSince.Store(0)
+		if issued.IsZero() {
+			issued = follow
+		}
+		e.setValid(issued)
+	} else if curTag != etag {
+		e.setValid(issued)
 	}
 	e.bytes.Store(db.Bytes())
 	e.rw.Unlock()
@@ -565,7 +573,7 @@ func (n *Node) activateMode(ctx context.Context, e *entity, h *head.Head, etag s
 // was collected meanwhile) in a fresh cache file, without holding e.rw so
 // concurrent ReadStale calls on an existing image stay unblocked.
 func (n *Node) restoreNew(ctx context.Context, e *entity, h *head.Head, etag string, tryWarm, forRead bool) (
-	*engine.DB, *head.Head, string, time.Time, []uint32, error) {
+	restored *engine.DB, _ *head.Head, _ string, _ time.Time, _ []uint32, _ error) {
 	select {
 	case n.recoveries <- struct{}{}:
 		defer func() { <-n.recoveries }()
@@ -591,7 +599,7 @@ func (n *Node) restoreNew(ctx context.Context, e *entity, h *head.Head, etag str
 			return nil, nil, "", time.Time{}, nil, err
 		}
 	}
-	defer func() { n.unreserveFor(e, need) }()
+	defer func() { n.unreserveFor(e, need, restored != nil) }()
 	// Peers can publish a grow/shrink chain or replace the head during
 	// restore. Charge only actual growth, before applying that link.
 	grow := func(pages uint32) error {

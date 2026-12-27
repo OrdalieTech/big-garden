@@ -422,3 +422,11 @@ A delta can overlap a previously applied range. After checking frame order and b
 The off-lock snapshot encoder now reads the private image in consecutive blocks of at most 64 KiB, stopping before the reserved SQLite lock page. It still encodes and checksums individual pages. The wire object, sequence, admission and locking protocol stay unchanged.
 
 In seven local overlap trials the same 515 input pages required four writes instead of 515. A 522-page copy needed 33 reads and produced the identical object. A streamed 262,156-page fixture skipped the reserved page and matched the independent page checksum. The sparse four-page control wrote the same bytes and its timing range overlapped.
+
+## D51. Account for a replacement image through reader drain
+
+A follower can restore a new image while readers still use the previous file. A successful restore used to release the build reservation before the writer acquired the swap gate. Another build could claim those bytes while both files still existed.
+
+Transfer the reservation to the busy entity under the node mutex. Keep both charges until admitted readers leave and the old file is discarded. The swap then records the live database size. A failed restore releases its reservation as before. The recovery slot remains available during the drain. Activation and follower replacement use the same installation path, with the original head-check timestamps.
+
+A pinned-reader test holds the old image, advances the writer through a snapshot and waits for the follower at the swap gate. Before this change, the reader node reported 2,170,880 bytes and admitted a competing reservation sized to fill the remaining budget. The same probe now refuses the reservation until it can fit. The final charge matches the installed image. This changes neither publication records nor the consistency guarantees of reads.

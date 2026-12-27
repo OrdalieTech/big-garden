@@ -262,19 +262,9 @@ func TestReuseDrainsReaders(t *testing.T) {
 		}
 		done <- err
 	}()
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		pin.rw.mu.Lock()
-		waiting := pin.rw.wWait > 0
-		pin.rw.mu.Unlock()
-		if waiting {
-			break
-		}
-		if time.Now().After(deadline) {
-			close(release)
-			t.Fatal("did not stage update while reader active")
-		}
-		time.Sleep(time.Millisecond)
+	if !waitForSwapWriter(&pin.rw) {
+		close(release)
+		t.Fatal("did not stage update while reader active")
 	}
 	// A handoff request concurrent with the swap must cancel retention.
 	n.stopCatchUpCopy()
@@ -588,5 +578,20 @@ func TestMirrorCrash(t *testing.T) {
 	}
 	if st := r.Stats(); st.WarmHits != 1 || st.ActivationBytes != 0 || st.CatchUpCopyBytes != 0 || st.ReusedCatchUps != 0 {
 		t.Fatalf("not recovered %#v", st)
+	}
+}
+
+// A real store can take wall-clock time to serve a replacement. Poll only
+// the gate state, under its lock, while the caller pins the prior reader.
+func waitForSwapWriter(g *rwGate) bool {
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		g.mu.Lock()
+		waiting := g.wWait > 0
+		g.mu.Unlock()
+		if waiting || time.Now().After(deadline) {
+			return waiting
+		}
+		time.Sleep(time.Millisecond)
 	}
 }

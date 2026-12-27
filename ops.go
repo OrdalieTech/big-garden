@@ -172,7 +172,7 @@ func (n *Node) owned(ctx context.Context, e *entity, ref Ref, t0 time.Time) erro
 	if e.db != nil {
 		return nil
 	}
-	if err := n.activateMode(ctx, e, h, etag, !t0.IsZero()); err != nil {
+	if err := n.activateMode(ctx, e, h, etag, true, !t0.IsZero(), time.Time{}); err != nil {
 		return err
 	}
 	if t0.IsZero() && !n.mine(e.h) {
@@ -1065,25 +1065,7 @@ checkHead:
 restore:
 	// Case C: cold or warm restore into a fresh file outside e.rw, then swap.
 	// restoreNew acquires n.recoveries and discards oldDB only if needed to fit CacheBytes.
-	db, gotH, gotTag, gotIssued, pages, err := n.restoreNew(ctx, e, cur, obj.ETag, oldDB == nil, true)
-	if err != nil {
-		return err
-	}
-	if !gotIssued.IsZero() {
-		issued = gotIssued
-	}
-	e.rw.Lock()
-	if e.db != nil {
-		e.db.Discard()
-	}
-	e.db, e.h, e.etag, e.pages = db, gotH, gotTag, pages
-	e.unverified = false
-	e.behindSince.Store(0)
-	e.setValid(issued)
-	e.bytes.Store(db.Bytes())
-	e.rw.Unlock()
-	n.writeSidecar(e)
-	return nil
+	return n.activateMode(ctx, e, cur, obj.ETag, oldDB == nil, true, issued)
 }
 
 // Lookup returns the stored outcome of id in freshly validated state, on

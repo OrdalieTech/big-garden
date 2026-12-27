@@ -1,3 +1,9 @@
+# Patch v0.7.8 (2026-12-27)
+
+Cache admission now accounts for a restored image while readers still hold the previous one. The recovery slot is available for other work during this wait. The installed image is charged at its live size after the swap. No protocol, storage format or API changes. See D51.
+
+Vet, pure Go tests, local RustFS, plain and sealed race tests passed. The existing production code budget remains exceeded (9,732 lines against 8,300, previously 9,741).
+
 # Patch v0.7.7 (2026-12-27)
 
 Replaying a delta skips the writes for byte-identical resident pages. Snapshot encoding from a private file copy batches reads up to 64 KiB. No new options, storage format or wire changes. See D50.

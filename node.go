@@ -848,10 +848,15 @@ func (n *Node) reclaim(self *entity, need int64, keepSelf bool) bool {
 	}
 }
 
-func (n *Node) unreserve(e *entity) { n.unreserveFor(e, n.buildBytes()) }
+func (n *Node) unreserve(e *entity) { n.unreserveFor(e, n.buildBytes(), false) }
 
-func (n *Node) unreserveFor(e *entity, need int64) {
+func (n *Node) unreserveFor(e *entity, need int64, restored bool) {
 	n.mu.Lock()
+	// Transfer the reservation to the busy entity until activateMode
+	// drains readers of its predecessor and records just the live size.
+	if restored {
+		e.bytes.Add(need)
+	}
 	n.reserved -= need
 	e.building = false
 	n.mu.Unlock()
