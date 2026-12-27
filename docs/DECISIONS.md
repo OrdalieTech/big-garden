@@ -438,3 +438,11 @@ A follower may observe several small publications between reads. D46 now permits
 Add Config.CatchUpCopyIdleTimeout to let callers with periodic bursts retain the one optional copy across a longer pause. Zero keeps three minutes. A negative duration is invalid. The field only affects the already opt-in staging copy. It changes no read or write semantics. Pressure, owner eviction and the existing stop signal can still release the copy early. The sweep interval is unchanged. No new functions, types, object formats or limits.
 
 A separate size guard excludes heads above this node's page ceiling from in-place replay. The engine rejects those before retiring its old image. Clearing the resident on that path left an open file unaccounted for. The usual activation and size checks still reject the oversized publication.
+
+## D53. Read consecutive preimages together
+
+Replacing a run of WAL pages and shrinking a database both remove old page contributions from the published checksum. Capture, restore and snapshot copies now share a reader that groups consecutive page numbers into at most 64 KiB. It reads no gaps and leaves out SQLite's lock page. A sparse read can start with one page of scratch. Each operation reuses its own LTX hasher, reset for each page.
+
+When the replay bound forces a snapshot, the encoder's checksum before and after each changed page gives that page's contribution. Apply it once to the rolling update from the published base. The final comparison against the full image still checks for a change outside the declared WAL pages.
+
+One local dense preimage test read exactly 16 MiB in 256 calls, previously 4,096. A sparse control kept all 66 separate reads. Fourteen alternating pairs in each of six capture workloads produced identical objects. Dense captures at the replay limit used less CPU in the paired trials. Sparse timings varied and extra scratch space can increase allocations.

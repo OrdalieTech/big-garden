@@ -2,11 +2,14 @@ package engine
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"io"
+	"slices"
 	"testing"
 
 	"github.com/OrdalieTech/big-garden/internal/head"
+	"github.com/superfly/ltx"
 )
 
 const growRows = `INSERT INTO t(v) SELECT randomblob(3000) FROM
@@ -124,4 +127,71 @@ func BenchmarkCaptureAtCap(b *testing.B) {
 			})
 		}
 	}
+}
+
+func TestXOROldPages(t *testing.T) {
+	lock := ltx.LockPgno(pageSize)
+	replaced := []uint32{1}
+	for p := uint32(3); p <= 35; p++ {
+		replaced = append(replaced, p)
+	}
+	for _, tc := range []struct {
+		name      string
+		current   uint32
+		previous  uint32
+		truncated []uint32
+		reads     []checksumRead
+	}{
+		{"growth", lock + 2, lock - 1, nil, []checksumRead{{1, 1}, {3, 16}, {19, 16}, {35, 1}}},
+		{"shrink", lock - 3, lock + 2, []uint32{lock - 2, lock - 1, lock + 1, lock + 2},
+			[]checksumRead{{1, 1}, {3, 16}, {19, 16}, {35, 1}, {lock - 2, 2}, {lock + 1, 2}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var reads checksumPageReader
+			start := ltx.ChecksumFlag | 100
+			got, err := xorOldPages(&reads, start, replaced, tc.current, tc.previous)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(reads, tc.reads) {
+				t.Fatalf("read ranges %v, want %v", reads, tc.reads)
+			}
+			want := start
+			var page [pageSize]byte
+			for _, p := range slices.Concat(replaced, tc.truncated) {
+				binary.BigEndian.PutUint32(page[:4], p)
+				want ^= ltx.ChecksumPage(p, page[:])
+			}
+			if got != want {
+				t.Fatalf("rolling checksum %s, want %s", got, want)
+			}
+		})
+	}
+}
+
+func TestXOROldPagesShortRead(t *testing.T) {
+	f := bytes.NewReader(make([]byte, 2*pageSize-1))
+	if _, err := xorOldPages(f, ltx.ChecksumFlag, []uint32{1, 2}, 2, 2); !errors.Is(err, io.EOF) {
+		t.Fatalf("truncated main file: %v", err)
+	}
+}
+
+type checksumRead struct {
+	first, count uint32
+}
+
+type checksumPageReader []checksumRead
+
+func (r *checksumPageReader) ReadAt(buf []byte, off int64) (int, error) {
+	if off%pageSize != 0 || len(buf)%pageSize != 0 {
+		return 0, errors.New("unaligned read")
+	}
+	first := uint32(off/pageSize) + 1
+	*r = append(*r, checksumRead{first, uint32(len(buf) / pageSize)})
+	clear(buf)
+	for page := range slices.Chunk(buf, pageSize) {
+		binary.BigEndian.PutUint32(page[:4], first)
+		first++
+	}
+	return len(buf), nil
 }

@@ -1,3 +1,11 @@
+# Release v0.8.1 (2026-12-27)
+
+Capture and restore group adjacent reads of old database pages, with a 64 KiB ceiling. A forced snapshot also reuses each changed page's checksum. Public calls, data formats, verification and replay limits are unchanged.
+
+In local paired tests, a dense 16 MiB preimage fell from 4,096 to 256 reads with exactly the same bytes. All 84 paired captures agreed on the resulting object. Sparse timings varied. See D53.
+
+Vet, the pure Go suite, local RustFS and plain and sealed race tests passed. The footprint check counted 9,756 production lines against the 8,300 target, up from 9,745. The remaining footprint checks passed.
+
 # Release v0.8.0 (2026-12-27)
 
 A reader that encounters a database over its local size limit now keeps the previous image accounted for until it is actually released. The failed sync still returns an error. A later sync can recover when the image fits.

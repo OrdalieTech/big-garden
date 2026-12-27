@@ -540,6 +540,7 @@ func applyDecoder(ctx context.Context, f *os.File, img Image, ref head.Ref, dec 
 		return img, 0, fmt.Errorf("%w: object %d..%d does not follow image at %d", ErrCorrupt, ref.MinSequence, ref.MaxSequence, img.Sequence)
 	}
 	sum, count := ltx.Checksum(img.Checksum), img.PageCount
+	hasher := ltx.NewHasher()
 	var ph ltx.PageHeader
 	// Snapshots are contiguous except for SQLite's lock page. Decode up to
 	// 32 pages directly into one write, flushing before that hole. Deltas
@@ -587,7 +588,7 @@ func applyDecoder(ctx context.Context, f *os.File, img Image, ref head.Ref, dec 
 			if bytes.Equal(old, data) {
 				continue
 			}
-			sum ^= ltx.ChecksumPage(ph.Pgno, old)
+			sum ^= ltx.ChecksumPageWithHasher(hasher, ph.Pgno, old)
 		} else {
 			grown++
 		}
@@ -598,7 +599,7 @@ func applyDecoder(ctx context.Context, f *os.File, img Image, ref head.Ref, dec 
 			}
 			used = 0
 		}
-		sum ^= ltx.ChecksumPage(ph.Pgno, data)
+		sum ^= ltx.ChecksumPageWithHasher(hasher, ph.Pgno, data)
 		if dropCache && used == 0 {
 			dropper.advance(int64(ph.Pgno) * pageSize)
 		}
@@ -612,13 +613,9 @@ func applyDecoder(ctx context.Context, f *os.File, img Image, ref head.Ref, dec 
 	if hd.Commit > count && grown != hd.Commit-count {
 		return img, 0, fmt.Errorf("%w: object grows to %d pages but carries %d of %d new pages", ErrCorrupt, hd.Commit, grown, hd.Commit-count)
 	}
-	for p := hd.Commit + 1; p <= count; p++ {
-		if p == ltx.LockPgno(pageSize) {
-			continue
-		}
-		if err := xorPage(&sum, f, p, old); err != nil {
-			return img, 0, err
-		}
+	sum, err := xorOldPages(f, sum, nil, hd.Commit, count)
+	if err != nil {
+		return img, 0, err
 	}
 	if err := f.Truncate(int64(hd.Commit) * pageSize); err != nil {
 		return img, 0, err

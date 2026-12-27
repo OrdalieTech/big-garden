@@ -67,20 +67,9 @@ func (d *DB) Capture(w io.Writer, deltas int, replay uint64) (Object, error) {
 		if n > d.pub.PageCount && grown != n-d.pub.PageCount {
 			return fmt.Errorf("%w: WAL lacks %d grown pages", ErrCorrupt, n-d.pub.PageCount-grown)
 		}
-		base := ltx.Checksum(d.pub.Checksum)
-		old := make([]byte, pageSize)
-		for _, p := range changed[:replaced] {
-			if err := xorPage(&base, d.main, p, old); err != nil {
-				return err
-			}
-		}
-		for p := n + 1; p <= d.pub.PageCount; p++ { // truncated pages
-			if p == ltx.LockPgno(pageSize) {
-				continue
-			}
-			if err := xorPage(&base, d.main, p, old); err != nil {
-				return err
-			}
+		base, err := xorOldPages(d.main, ltx.Checksum(d.pub.Checksum), changed[:replaced], n, d.pub.PageCount)
+		if err != nil {
+			return err
 		}
 		if deltas == head.MaxDeltas || replay+uint64(end) > 2*uint64(n)+256 {
 			return d.snapshot(w, m, n, &o, changed, &base)
@@ -164,12 +153,15 @@ func (d *DB) snapshot(w io.Writer, m Meta, n uint32, o *Object, changed []uint32
 		if p != i {
 			return fmt.Errorf("engine: sqlite_dbpage returned page %d at position %d", p, i)
 		}
-		if len(changed) > 0 && p == changed[0] {
-			*sum ^= ltx.ChecksumPage(p, data)
-			changed = changed[1:]
-		}
+		before := e.sum
 		if err := e.page(p, data); err != nil {
 			return err
+		}
+		if len(changed) > 0 && p == changed[0] {
+			// The encoder XORed in exactly this page. Reuse its contribution
+			// for the separate update from the published base.
+			*sum ^= before ^ e.sum
+			changed = changed[1:]
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -249,29 +241,74 @@ func (d *DB) walPages() ([]uint32, error) {
 	return slices.Compact(pages), nil
 }
 
-// xorPage reads page p of f into buf and XORs its checksum into sum.
-func xorPage(sum *ltx.Checksum, f io.ReaderAt, p uint32, buf []byte) error {
-	if _, err := f.ReadAt(buf, int64(p-1)*pageSize); err != nil {
-		return err
+// readImagePages visits sorted, distinct replaced pages followed by the
+// contiguous tail (current, previous]. No gap or SQLite lock page is read.
+// A sparse invocation needs one page of scratch. Dense reads stop at 64 KiB.
+func readImagePages(f io.ReaderAt, replaced []uint32, current, previous uint32, visit func(uint32, []byte) error) error {
+	const pages = (64 << 10) / pageSize
+	lock := ltx.LockPgno(pageSize)
+	var buf []byte
+	for len(replaced) != 0 || current < previous {
+		var p, n uint32
+		if len(replaced) != 0 {
+			p, n = replaced[0], 1
+			for int(n) < min(len(replaced), pages) && replaced[n] == p+n {
+				n++
+			}
+			replaced = replaced[n:]
+		} else {
+			p = current + 1
+			if p == lock {
+				current++
+				continue
+			}
+			n = min(pages, previous-current)
+			if p < lock {
+				n = min(n, lock-p)
+			}
+			current += n
+		}
+		if size := int(n) * pageSize; len(buf) < size {
+			buf = make([]byte, min(pages*pageSize, max(size, len(buf)*2)))
+		}
+		block := buf[:n*pageSize]
+		if _, err := f.ReadAt(block, int64(p-1)*pageSize); err != nil {
+			return err
+		}
+		for page := range slices.Chunk(block, pageSize) {
+			if err := visit(p, page); err != nil {
+				return err
+			}
+			p++
+		}
 	}
-	*sum ^= ltx.ChecksumPage(p, buf)
 	return nil
+}
+
+func xorOldPages(f io.ReaderAt, sum ltx.Checksum, replaced []uint32, current, previous uint32) (ltx.Checksum, error) {
+	h := ltx.NewHasher()
+	err := readImagePages(f, replaced, current, previous, func(p uint32, data []byte) error {
+		sum ^= ltx.ChecksumPageWithHasher(h, p, data)
+		return nil
+	})
+	return sum, err
 }
 
 // encoder writes one LTX object while hashing its bytes and keeping the
 // rolling checksum. sum holds the XOR of the page checksums; e.page adds a
 // page, and the caller XORs out pages it replaces or truncates.
 type encoder struct {
-	enc  *ltx.Encoder
-	bw   *bufio.Writer
-	out  hashWriter
-	sum  ltx.Checksum
-	obj  Object
-	prev uint32
+	hasher hash.Hash64
+	enc    *ltx.Encoder
+	bw     *bufio.Writer
+	out    hashWriter
+	sum    ltx.Checksum
+	obj    Object
+	prev   uint32
 }
 
 func newEncoder(w io.Writer, commit uint32, min, max uint64, pre head.Checksum) (*encoder, error) {
-	e := &encoder{out: hashWriter{w: w, h: sha256.New()}, sum: ltx.Checksum(pre)}
+	e := &encoder{hasher: ltx.NewHasher(), out: hashWriter{w: w, h: sha256.New()}, sum: ltx.Checksum(pre)}
 	e.bw = bufio.NewWriterSize(&e.out, 64<<10)
 	e.enc, _ = ltx.NewEncoder(e.bw) // never fails
 	e.obj = Object{Ref: head.Ref{MinSequence: min, MaxSequence: max, PreChecksum: pre}, PageCount: commit}
@@ -287,7 +324,7 @@ func (e *encoder) page(p uint32, data []byte) error {
 		return fmt.Errorf("engine: page %d of %d bytes after page %d", p, len(data), e.prev)
 	}
 	e.prev = p
-	e.sum ^= ltx.ChecksumPage(p, data)
+	e.sum ^= ltx.ChecksumPageWithHasher(e.hasher, p, data)
 	e.obj.Pages++
 	return e.enc.EncodePage(ltx.PageHeader{Pgno: p}, data)
 }
@@ -344,31 +381,11 @@ func SnapshotFile(w io.Writer, f io.ReaderAt, img Image) (Object, error) {
 	if err != nil {
 		return Object{}, err
 	}
-	// Read the copy sequentially in bounded blocks, stopping before
-	// SQLite's lock page. It is counted, never read or encoded.
-	const pages = (64 << 10) / pageSize
-	buf := make([]byte, min(img.PageCount, pages)*pageSize)
-	lock := ltx.LockPgno(pageSize)
-	for p := uint32(1); p <= img.PageCount; {
-		if p == lock {
-			e.obj.Pages++
-			p++
-			continue
-		}
-		n := min(pages, img.PageCount-p+1)
-		if p < lock {
-			n = min(n, lock-p)
-		}
-		block := buf[:n*pageSize]
-		if _, err := f.ReadAt(block, int64(p-1)*pageSize); err != nil {
-			return Object{}, err
-		}
-		for page := range slices.Chunk(block, pageSize) {
-			if err := e.page(p, page); err != nil {
-				return Object{}, err
-			}
-			p++
-		}
+	if img.PageCount >= ltx.LockPgno(pageSize) {
+		e.obj.Pages++ // counted, never read or encoded
+	}
+	if err := readImagePages(f, nil, 0, img.PageCount, e.page); err != nil {
+		return Object{}, err
 	}
 	o, err := e.close()
 	if err != nil {
