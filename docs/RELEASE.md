@@ -1,3 +1,11 @@
+# Patch v0.7.4 (2026-12-27)
+
+A follower now checks the head once when a successful resident checksum took at least five seconds and reads continued during the scan. Verification admission is released before the conditional request. Both admission to storage and the request share the existing attempt timeout. Idle and short scans incur no additional storage calls.
+
+A virtual-time test using a 33 MiB local image reproduced an update left at sequence 1 after the last read. The same test advances to sequence 2 with one catch-up, checks an unchanged head once and settles when storage is saturated. No API or stored format changes.
+
+Vet, pure Go tests, local RustFS, plain and sealed race tests passed. The existing production code budget remains exceeded (9,730 lines against 8,300, previously 9,719). D47 records the cost.
+
 # Patch v0.7.3 (2026-12-26)
 
 Capture decides whether the replay cap requires a snapshot from the same sorted WAL pages used for a delta. A forced snapshot checks the rolling and full image checksums in one scan. Ordinary deltas consume SQLite page data while the driver still owns the buffer. This preserves the object format, thresholds and restore rules.

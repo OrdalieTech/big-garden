@@ -943,3 +943,90 @@ func TestWarmFollowerDeltaRetry(t *testing.T) {
 		t.Fatal("did not catch up on retry")
 	}
 }
+
+// Once admitted, a large image can outlast the queued follower's polling
+// interval. The last read occurs during the checksum, before publication.
+func TestWarmActiveScanPublication(t *testing.T) {
+	for _, mode := range []string{"idle", "unchanged", "changed", "saturated"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				mem, dir := storetest.NewMem(), t.TempDir()
+				large := func(l *Limits) { l.EntityBytes = 48 << 20; l.Recoveries = 1 }
+				writer := warmNode(t, mem, "writer", t.TempDir(), large)
+				ref, _, err := writer.Create(bg, "scanning", newReq(t, "create", 1), func(tx *Tx) ([]byte, error) {
+					if _, err := createKV(tx); err != nil {
+						return nil, err
+					}
+					_, err := tx.Exec(bg, "CREATE TABLE padding(value BLOB); WITH RECURSIVE seq(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM seq WHERE x<1056) INSERT INTO padding SELECT zeroblob(32768) FROM seq")
+					return nil, err
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				reader := warmNode(t, mem, "reader", dir, large)
+				readAll(t, reader, ref)
+				if err := reader.Close(bg); err != nil {
+					t.Fatal(err)
+				}
+				n := warmNode(t, mem, "reader", dir, large)
+				n.verifyPace.Interval = 250 * time.Millisecond
+				e, err := n.entity(ref.Key)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer n.drop(e)
+				read := func() {
+					t.Helper()
+					if _, err := n.ReadStale(bg, ref, 1, 2*time.Second, func(*View) ([]byte, error) { return nil, nil }); err != nil {
+						t.Fatal(err)
+					}
+					synctest.Wait()
+				}
+				read()
+				time.Sleep(6 * time.Second)
+				if mode != "idle" {
+					read()
+				}
+				if _, valid := e.validAge(); valid || !e.refreshing.Load() || len(n.verifyWarm) != 1 {
+					t.Fatal("expected ongoing verification without a freshness proof")
+				}
+				if mode == "changed" {
+					writeN(t, writer, ref, 0, 1)
+				}
+				if mode == "saturated" {
+					slots := n.st.(limited).sem
+					for range cap(slots) {
+						slots <- struct{}{}
+						defer func() { <-slots }()
+					}
+				}
+				before := lastSeq(mem)
+				time.Sleep(4 * time.Second)
+				synctest.Wait()
+				if e.unverified || e.refreshing.Load() || len(n.verifyWarm) != 0 {
+					t.Fatal("verification failed to settle")
+				}
+				switch mode {
+				case "idle":
+					if lastSeq(mem) != before {
+						t.Fatal("unexpected storage request on idle image")
+					}
+				case "saturated":
+					if lastSeq(mem) != before || e.retryAfter.Load() == 0 {
+						t.Fatal("late head check should time out in admission and signal retry")
+					}
+				case "unchanged":
+					j := mem.Journal()
+					if a := j[len(j)-1]; a.Seq != before+1 || a.Cond == "" || a.Outcome != store.NotModified {
+						t.Fatal("no conditional head check after a long, active scan")
+					}
+				case "changed":
+					if e.h.Sequence != 2 || n.Stats().CatchUps != 1 {
+						t.Fatalf("last requested image stayed at sequence %d, catch-ups=%d", e.h.Sequence, n.Stats().CatchUps)
+					}
+					wantRows(t, n, ref, 1)
+				}
+			})
+		})
+	}
+}

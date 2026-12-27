@@ -392,3 +392,11 @@ On a large, frequently updated entity, the local copy for D40 can cost more than
 D37 also applies before downloading recovery spools. Remove the directory entry of a file-backed spool before its first write so closing it releases the blocks even after directory permissions change. For follower catch-up, charge the largest intermediate commit through installation, including the in-place path. A streamed restore increases its reservation after reading each header, before applying its frames. Failed staging-image unlinks stay charged until a successful retry. The stop signal remains effective if the first unlink fails.
 
 `TestRecoverySpoolBudget` checks admission before a second GET. `TestReuseStreamPeak` exercises growing and shrinking links when a disk spool cannot fit. `TestReuseChargedAfterTransfer` injects a failed side-file unlink. `TestMirrorCrash` terminates a subprocess with a truncated spare and verifies recovery of the live image without a cold activation.
+
+## D47. Revalidate an active image after a long resident checksum
+
+D43 checks the head while queued. Reads can also arrive during the checksum itself. If that scan took at least one poll interval and the last use changed, issue one conditional head request after successful verification. This closes the gap for a reader that never makes a further call. This is asynchronous and does not change the validity rules of the read that started the work.
+
+Release checksum admission first. Charge both storage admission and the conditional read against the existing attempt timeout. Use the verified image as the base for ordinary follower reconciliation. A failed poll never extends freshness past the previously confirmed check. Short scans and idle images add no request.
+
+`TestWarmActiveScanPublication` covers an idle scan, a conditional 304, a publication during verification and exhausted storage admission. The last case caught an unbounded wait in an initial implementation. The shared bounded poll adds 11 production lines over 0.7.3, bringing the existing overrun to 9,730 lines against 8,300. The additional state is confined to the call stack. There is no new worker, option, storage format or exported API.

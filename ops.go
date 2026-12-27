@@ -744,6 +744,16 @@ func (n *Node) refreshAsync(e *entity, ref Ref, maxAge time.Duration) {
 	}()
 }
 
+const warmPollInterval = 5 * time.Second
+
+// Include admission in the deadline. The caller may already hold a
+// verification slot or the entity's mutex when storage is saturated.
+func (n *Node) pollWarm(ctx context.Context, e *entity, tag string) (store.Object, error) {
+	poll, stop := context.WithTimeout(ctx, n.cfg.Limits.StorageAttemptTimeout)
+	defer stop()
+	return n.st.Get(poll, head.HeadKey(e.key), tag, head.MaxHeadBytes)
+}
+
 // waitWarm keeps one place in the checksum queue while checking the
 // authoritative ETag for continued reads. Idle images do not generate polls.
 // Return the changed head to the caller, or finish normal admission.
@@ -760,16 +770,12 @@ func (n *Node) waitWarm(ctx context.Context, e *entity, tag string) (held bool, 
 				return
 			}
 			held = true
-		case <-time.After(5 * time.Second):
+		case <-time.After(warmPollInterval):
 		}
 		if now := e.usedUnix.Load(); last != now {
 			last = now
 			issued = time.Now()
-			// A grant can race storage admission. Bound that wait as well
-			// as the request so it cannot hold up the verification queue.
-			poll, stop := context.WithTimeout(ctx, n.cfg.Limits.StorageAttemptTimeout)
-			obj, err = n.st.Get(poll, head.HeadKey(e.key), tag, head.MaxHeadBytes)
-			stop()
+			obj, err = n.pollWarm(ctx, e, tag)
 			if store.OutcomeOf(err) != store.NotModified {
 				break
 			}
@@ -841,7 +847,7 @@ checkHead:
 	}
 	// Case A: data unchanged (only owner/compaction changed).
 	if oldDB != nil && oldDB.Published() == imageOf(cur) {
-		verified := true
+		verified, recheck := true, false
 		if e.unverified {
 			// Limit background scans separately from cold restores. While
 			// queued, leave the entity available to strong reads and writes.
@@ -867,8 +873,10 @@ checkHead:
 					issued = at
 				}
 			}
+			start, last := time.Now(), e.usedUnix.Load()
 			verifyErr := n.verifyResident(ctx, oldDB, cur)
 			n.verifyWarm.Unlock()
+			recheck = time.Since(start) >= warmPollInterval && e.usedUnix.Load() != last
 			if ctx.Err() != nil {
 				return storeError(ctx.Err())
 			}
@@ -888,6 +896,13 @@ checkHead:
 			e.setValid(issued)
 			e.rw.Unlock()
 			n.writeSidecar(e)
+			if recheck {
+				// Reads during a long scan missed queue polling. Check once
+				// with the verified base. e.unverified is now false.
+				oldH, issued = cur, time.Now()
+				obj, err = n.pollWarm(ctx, e, obj.ETag)
+				goto checkHead
+			}
 			return nil
 		}
 	}
