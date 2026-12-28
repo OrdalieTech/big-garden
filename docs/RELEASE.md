@@ -1,3 +1,9 @@
+# Release v0.8.5 (2026-12-28)
+
+Warm databases over 1 GiB now verify separately from smaller ones on nodes configured for a single recovery, using a shared checksum pace. Canceled checks can leave the queue promptly. Every image still requires verification. The public API, recovery capacity and storage format are unchanged. See D57.
+
+In two paired local runs, three smaller images finished in 1.71 seconds instead of about 17.8 seconds behind a large image. The large check took about 1.36 seconds longer on average. Vet, pure Go tests, local RustFS and plain and sealed race suites passed. Production footprint was 9,866 lines against the 8,300 target, up from 9,846. The other footprint checks passed.
+
 # Release v0.8.4 (2026-12-27)
 
 Big Garden keeps parked SQLite files charged to the cache while they open and wait for existing readers. This prevents a second operation from reserving the same space during a warm attachment. Failed cleanup remains accounted for until removal. No public API or storage changes. See D56.

@@ -828,6 +828,56 @@ func TestWarmVerificationBound(t *testing.T) {
 	}
 }
 
+func TestWarmSmallVerificationPassesLargeScan(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		mem, dir := storetest.NewMem(), t.TempDir()
+		n := warmNode(t, mem, "a", dir, nil)
+		ref, _, err := n.Create(bg, "ordinary", newReq(t, "create", 1), func(tx *Tx) ([]byte, error) {
+			if _, err := createKV(tx); err != nil {
+				return nil, err
+			}
+			_, err := tx.Exec(bg, "CREATE TABLE padding(value BLOB); WITH RECURSIVE seq(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM seq WHERE x<64) INSERT INTO padding SELECT zeroblob(32768) FROM seq")
+			return nil, err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := n.Close(bg); err != nil {
+			t.Fatal(err)
+		}
+		n = warmNode(t, mem, "a", dir, func(l *Limits) { l.EntityBytes = 2 << 30; l.Recoveries = 1 })
+		const split = largeWarmVerificationBytes / head.PageSize
+		large := n.warmVerifyGate(&head.Head{PageCount: split + 1})
+		if large == n.warmVerifyGate(&head.Head{PageCount: split}) || cap(large) != 1 || cap(n.verifyWarm) != 1 {
+			t.Fatal("expected separate bounded warm lanes")
+		}
+		large.Lock()
+		n.verifyPace.Interval = time.Second
+		e, err := n.entity(ref.Key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer n.drop(e)
+		if _, err := n.ReadStale(bg, ref, 1, time.Hour, func(*View) ([]byte, error) { return nil, nil }); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if _, valid := e.validAge(); valid || len(n.verifyWarm) != 1 {
+			t.Fatal("ordinary checksum scan did not start with the shared pace")
+		}
+		time.Sleep(3 * time.Second)
+		synctest.Wait()
+		if _, valid := e.validAge(); !valid || e.unverified.Load() || len(n.verifyWarm) != 0 {
+			t.Fatal("ordinary image did not verify while the large slot was occupied")
+		}
+		large.Unlock()
+		before := time.Now()
+		if err := n.verifyResident(bg, e.db, e.h); err != nil || time.Since(before) != 0 {
+			t.Fatalf("idle small check was paced: elapsed=%v err=%v", time.Since(before), err)
+		}
+	})
+}
+
 func warmStableRow(t *testing.T, damage bool) (*storetest.Mem, *Node, *Node, Ref, string) {
 	t.Helper()
 	const stable = "unchanged base row"

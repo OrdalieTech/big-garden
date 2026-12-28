@@ -1022,7 +1022,8 @@ func fileImage(f *os.File, seq uint64) (Image, error) {
 // recovery scans. Configure Interval before first use.
 type ChecksumPace struct {
 	Interval time.Duration
-	mu       sync.Mutex
+	init     sync.Once
+	turn     chan struct{}
 	next     time.Time
 }
 
@@ -1044,8 +1045,14 @@ func (r *checksumReader) Read(b []byte) (int, error) {
 }
 
 func (p *ChecksumPace) wait(ctx context.Context) error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	// A second scan can expire while the first is waiting for its turn.
+	p.init.Do(func() { p.turn = make(chan struct{}, 1) })
+	select {
+	case p.turn <- struct{}{}:
+		defer func() { <-p.turn }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 	if pause := time.Until(p.next); pause > 0 {
 		select {
 		case <-time.After(pause):

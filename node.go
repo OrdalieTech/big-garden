@@ -47,6 +47,7 @@ type Node struct {
 	copyStopped bool                      // no more mirrors after CatchUpCopyStop
 	verifyPace  engine.ChecksumPace
 	verifyWarm  gate          // background checksum scans, independent of cold activation
+	verifyLarge gate          // optional separate slot for large warm checks
 	recoveries  chan struct{} // one token per activation in progress (Limits.Recoveries)
 	staging     atomic.Int64  // bytes of objects being uploaded (Stats)
 	logged      atomic.Int64  // unix nanos of the last log line (rate limit)
@@ -106,6 +107,9 @@ func open(ctx context.Context, cfg Config, st store.Store) (*Node, error) {
 		recoveries: make(chan struct{}, cfg.Limits.Recoveries), verifyWarm: make(gate, cfg.Limits.Recoveries)}
 	var err error
 	n.verifyPace.Interval = time.Second / 64
+	if cfg.Limits.Recoveries == 1 && cfg.Limits.EntityBytes > largeWarmVerificationBytes {
+		n.verifyLarge = make(gate, 1)
+	}
 	if n.drv, err = engine.NewDriver(cfg.Extend); err != nil {
 		return nil, invalid("Config.Extend: " + err.Error())
 	}

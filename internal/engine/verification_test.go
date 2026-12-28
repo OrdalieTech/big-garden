@@ -47,6 +47,30 @@ func TestWarmChecksumPacing(t *testing.T) {
 	}
 }
 
+func TestVerificationQueueCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := &ChecksumPace{Interval: time.Second}
+		start := time.Now()
+		if err := p.wait(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		next := make(chan error, 1)
+		go func() { next <- p.wait(t.Context()) }()
+		synctest.Wait()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Millisecond)
+		defer cancel()
+		if err := p.wait(ctx); !errors.Is(err, context.DeadlineExceeded) || time.Since(start) != time.Millisecond {
+			t.Fatalf("queued cancellation returned %v at %v", err, time.Since(start))
+		}
+		if err := <-next; err != nil || time.Since(start) != time.Second {
+			t.Fatalf("earlier scan returned %v at %v", err, time.Since(start))
+		}
+		if err := p.wait(t.Context()); err != nil || time.Since(start) != 2*time.Second {
+			t.Fatalf("next scan returned %v at %v", err, time.Since(start))
+		}
+	})
+}
+
 func TestSharedVerificationBudget(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		pace := &ChecksumPace{Interval: time.Second / 64}

@@ -784,7 +784,17 @@ func (n *Node) refreshAsync(e *entity, ref Ref, maxAge time.Duration) {
 	}()
 }
 
-const warmPollInterval = 5 * time.Second
+const (
+	warmPollInterval           = 5 * time.Second
+	largeWarmVerificationBytes = 1 << 30
+)
+
+func (n *Node) warmVerifyGate(h *head.Head) gate {
+	if n.verifyLarge != nil && int64(h.PageCount)*head.PageSize > largeWarmVerificationBytes {
+		return n.verifyLarge
+	}
+	return n.verifyWarm
+}
 
 // Include admission in the deadline. The caller may already hold a
 // verification slot or the entity's mutex when storage is saturated.
@@ -797,11 +807,11 @@ func (n *Node) pollWarm(ctx context.Context, e *entity, tag string) (store.Objec
 // waitWarm keeps one place in the checksum queue while checking the
 // authoritative ETag for continued reads. Idle images do not generate polls.
 // Return the changed head to the caller, or finish normal admission.
-func (n *Node) waitWarm(ctx context.Context, e *entity, tag string) (held bool, obj store.Object, issued time.Time, err error) {
+func (n *Node) waitWarm(ctx context.Context, e *entity, tag string, scans gate) (held bool, obj store.Object, issued time.Time, err error) {
 	wait, cancel := context.WithCancel(ctx)
 	defer cancel()
 	ready := make(chan error, 1)
-	go func() { ready <- n.verifyWarm.lock(wait) }()
+	go func() { ready <- scans.lock(wait) }()
 	last := e.usedUnix.Load()
 	for {
 		select {
@@ -826,15 +836,17 @@ func (n *Node) waitWarm(ctx context.Context, e *entity, tag string) (held bool, 
 	}
 	cancel()
 	if held || <-ready == nil { // the grant may have raced the GET
-		n.verifyWarm.Unlock()
+		scans.Unlock()
 	}
 	return false, obj, issued, err
 }
 
-// Pace large background scans on nodes configured for serial recovery.
+// When the large slot is occupied, checks starting in the other
+// slot share its pace. Preserve the existing short, unpaced checks
+// on idle disks, including checks before applying deltas.
 func (n *Node) verifyResident(ctx context.Context, db *engine.DB, h *head.Head) error {
 	var pace *engine.ChecksumPace
-	if n.cfg.Limits.Recoveries == 1 && int64(h.PageCount)*head.PageSize > 32<<20 {
+	if n.cfg.Limits.Recoveries == 1 && (len(n.verifyLarge) != 0 || int64(h.PageCount)*head.PageSize > 32<<20) {
 		pace = &n.verifyPace
 	}
 	return db.Verify(ctx, h, pace)
@@ -900,14 +912,15 @@ checkHead:
 		if e.unverified.Load() {
 			// Limit background scans separately from cold restores. While
 			// queued, leave the entity available to strong reads and writes.
-			if !n.verifyWarm.TryLock() {
+			scans := n.warmVerifyGate(cur)
+			if !scans.TryLock() {
 				e.mu.Unlock()
-				held, next, at, pollErr := n.waitWarm(ctx, e, obj.ETag)
+				held, next, at, pollErr := n.waitWarm(ctx, e, obj.ETag, scans)
 				e.mu.Lock()
 				// Foreground work may have replaced or verified the image.
 				if e.db != oldDB || e.h != oldH || !e.unverified.Load() || e.unresolved != nil || ctx.Err() != nil {
 					if held {
-						n.verifyWarm.Unlock()
+						scans.Unlock()
 					}
 					if ctx.Err() != nil {
 						return storeError(ctx.Err())
@@ -924,7 +937,7 @@ checkHead:
 			}
 			start, last := time.Now(), e.usedUnix.Load()
 			verifyErr := n.verifyResident(ctx, oldDB, cur)
-			n.verifyWarm.Unlock()
+			scans.Unlock()
 			e.quarantineWarm(ctx, verifyErr)
 			if ctx.Err() != nil {
 				return storeError(ctx.Err())
