@@ -864,9 +864,9 @@ func (n *Node) warmRestore(ctx context.Context, e *entity, h *head.Head, forRead
 			return nil, nil, storeError(err)
 		}
 		if err == nil && len(objs) > 1 {
-			var peak uint32
-			if peak, err = engine.CheckObjects(refs[i:], objs); err == nil {
-				if err = grow(peak); err != nil {
+			var suffix engine.Suffix
+			if suffix, err = engine.CheckObjects(refs[i:], objs); err == nil {
+				if err = grow(suffix.Peak()); err != nil {
 					n.unclaimWarm(e.key, path, w)
 					return nil, nil, err
 				}

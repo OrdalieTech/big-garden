@@ -1001,11 +1001,12 @@ checkHead:
 				e.unverified.Store(false)
 			}
 			objs, done, oerr := n.objects(ctx, refs[i:], cur, &n.counters.activationBytes, false)
-			var peak uint32
+			var suffix engine.Suffix
 			if oerr == nil {
-				peak, oerr = engine.CheckObjects(refs[i:], objs)
+				suffix, oerr = engine.CheckObjects(refs[i:], objs)
 			}
 			if oerr == nil {
+				peak := suffix.Peak()
 				// Both catch-up paths install a verified image under e.rw.
 				install := func(db *engine.DB, pages []uint32) {
 					if prev := links(oldH); len(e.pages) >= i && len(prev) >= i && slices.Equal(prev[:i], refs[:i]) {
@@ -1027,7 +1028,7 @@ checkHead:
 				need := int64(max(oldH.PageCount, cur.PageCount, peak))*head.PageSize + 1<<20
 				if spare, ok := n.reserveHeadroom(oldDB, need); ok {
 					stagePath := filepath.Join(n.dir, head.NewID().String()+".db")
-					newDB, newPages, cerr := oldDB.CatchUpCopy(ctx, stagePath, spare, n.maxPages(), cur, refs[i:], objs)
+					newDB, newPages, cerr := oldDB.CatchUpCopy(ctx, stagePath, spare, n.maxPages(), cur, suffix)
 					if cerr == nil {
 						e.rw.Lock()
 						if n.isClosed() || ctx.Err() != nil {
@@ -1044,7 +1045,7 @@ checkHead:
 						}
 						e.rw.Unlock()
 						n.writeSidecar(e)
-						n.retireStage(ctx, e, prev, need, newPages, refs[i:], objs)
+						n.retireStage(ctx, e, prev, need, newPages, suffix)
 						done()
 						<-n.recoveries
 						return nil

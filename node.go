@@ -981,9 +981,9 @@ func (n *Node) mirrorRoom(e *entity, size, need int64, pages []uint32) bool {
 
 // Retire after the swap drains old readers. The live size and staging
 // reservation cover both images until we transfer or free the latter.
-func (n *Node) retireStage(ctx context.Context, e *entity, old *engine.DB, need int64, pages []uint32, refs []head.Ref, objs []io.ReaderAt) {
+func (n *Node) retireStage(ctx context.Context, e *entity, old *engine.DB, need int64, pages []uint32, suffix engine.Suffix) {
 	size := e.db.Bytes()
-	if ctx.Err() == nil && n.mirrorRoom(e, size, need, pages) && n.mirror(ctx, e, old, need, refs, objs) {
+	if ctx.Err() == nil && n.mirrorRoom(e, size, need, pages) && n.mirror(ctx, e, old, need, suffix) {
 		return
 	}
 	err := old.Discard()
@@ -994,7 +994,7 @@ func (n *Node) retireStage(ctx context.Context, e *entity, old *engine.DB, need 
 	n.mu.Unlock()
 }
 
-func (n *Node) mirror(ctx context.Context, e *entity, old *engine.DB, need int64, refs []head.Ref, objs []io.ReaderAt) bool {
+func (n *Node) mirror(ctx context.Context, e *entity, old *engine.DB, need int64, suffix engine.Suffix) bool {
 	defer func() {
 		n.mu.Lock()
 		n.mirroring = false
@@ -1013,7 +1013,7 @@ func (n *Node) mirror(ctx context.Context, e *entity, old *engine.DB, need int64
 	if dir.Close() != nil || err != nil || ctx.Err() != nil {
 		return false
 	}
-	m, err := old.Mirror(ctx, e.h, refs, objs)
+	m, err := old.Mirror(ctx, e.h, suffix)
 	if err != nil {
 		return false
 	}

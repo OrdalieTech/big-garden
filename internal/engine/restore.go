@@ -15,6 +15,7 @@ import (
 	"os"
 	"reflect"
 	"runtime"
+	"slices"
 
 	"github.com/OrdalieTech/big-garden/internal/head"
 	"github.com/superfly/ltx"
@@ -210,22 +211,32 @@ func (d *DB) Verify(ctx context.Context, h *head.Head, pace *ChecksumPace) error
 	return errors.Join(err, c.close())
 }
 
-// CheckObjects verifies each object's length, SHA-256 and LTX frame bounds
-// against its reference without touching any database file. Return the
-// largest intermediate commit so staging also covers growth before a shrink.
-func CheckObjects(refs []head.Ref, objs []io.ReaderAt) (uint32, error) {
+// Suffix binds each checked reference and intermediate commit to its spool.
+// A reader may change underneath us. Never install a replay without verifying
+// the consumed bytes again, and never write past the reserved commit.
+type Suffix struct {
+	peak    uint32
+	refs    []head.Ref
+	objs    []io.ReaderAt
+	commits []uint32
+}
+
+func (s Suffix) Peak() uint32 { return s.peak }
+
+// CheckObjects verifies length, SHA-256, header and frame bounds before staging.
+func CheckObjects(refs []head.Ref, objs []io.ReaderAt) (Suffix, error) {
 	if len(refs) != len(objs) {
-		return 0, errors.New("engine: object count differs from refs")
+		return Suffix{}, errors.New("engine: object count differs from refs")
 	}
-	var peak uint32
-	for i, ref := range refs {
-		dec, err := openObject(objs[i], ref)
+	s := Suffix{refs: slices.Clone(refs), objs: slices.Clone(objs), commits: make([]uint32, len(refs))}
+	for i, ref := range s.refs {
+		commit, err := checkObject(s.objs[i], ref)
 		if err != nil {
-			return 0, err
+			return Suffix{}, err
 		}
-		peak = max(peak, dec.Header().Commit)
+		s.commits[i], s.peak = commit, max(s.peak, commit)
 	}
-	return peak, nil
+	return s, nil
 }
 
 // CatchUp applies the delta suffix refs/objs directly onto d's already-verified
@@ -239,7 +250,7 @@ func (d *DB) CatchUp(ctx context.Context, maxPages uint32, h *head.Head, refs []
 	if err != nil {
 		return nil, err
 	}
-	reopened, pages, err := d.finishCatchUp(ctx, f, maxPages, h, refs, objs, nil)
+	reopened, pages, err := d.finishCatchUp(ctx, f, maxPages, h, Suffix{refs: refs, objs: objs}, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -313,8 +324,8 @@ func (s *Mirror) Intact() bool {
 
 // Mirror replays an already checked suffix on a retired resident.
 // The open file must be discarded or consumed by CatchUpCopy.
-func (d *DB) Mirror(ctx context.Context, h *head.Head, refs []head.Ref, objs []io.ReaderAt) (*Mirror, error) {
-	if len(refs) == 0 || len(refs) != len(objs) {
+func (d *DB) Mirror(ctx context.Context, h *head.Head, s Suffix) (*Mirror, error) {
+	if len(s.commits) == 0 {
 		return nil, errors.New("engine: expected verified deltas")
 	}
 	f, err := d.retire()
@@ -322,7 +333,7 @@ func (d *DB) Mirror(ctx context.Context, h *head.Head, refs []head.Ref, objs []i
 		return nil, err
 	}
 	m := &Mirror{file: f}
-	if m.Image, _, err = d.applySuffix(ctx, f, h, refs, objs); err == nil {
+	if m.Image, _, err = d.applySuffix(ctx, f, h, s); err == nil {
 		if m.Info, err = f.Stat(); err == nil && m.Info.Size() != int64(m.Image.PageCount)*pageSize {
 			err = ErrCorrupt
 		}
@@ -337,8 +348,8 @@ func (d *DB) Mirror(ctx context.Context, h *head.Head, refs []head.Ref, objs []i
 // CatchUpCopy stages from an open mirror of d or copies its settled file
 // to stagePath. Both leave d intact for concurrent ReadConcurrent calls.
 // On failure the stage is discarded.
-func (d *DB) CatchUpCopy(ctx context.Context, stagePath string, mirror *Mirror, maxPages uint32, h *head.Head, refs []head.Ref, objs []io.ReaderAt) (*DB, []uint32, error) {
-	if len(refs) == 0 || len(refs) != len(objs) || h.PageCount > maxPages {
+func (d *DB) CatchUpCopy(ctx context.Context, stagePath string, mirror *Mirror, maxPages uint32, h *head.Head, s Suffix) (*DB, []uint32, error) {
+	if len(s.commits) == 0 || h.PageCount > maxPages {
 		err := errors.New("engine: invalid catch-up objects or page limit")
 		if mirror != nil {
 			err = errors.Join(err, mirror.Discard())
@@ -347,7 +358,7 @@ func (d *DB) CatchUpCopy(ctx context.Context, stagePath string, mirror *Mirror, 
 	}
 	if mirror != nil {
 		if mirror.Image == d.pub && mirror.Intact() {
-			db, pages, err := d.finishCatchUp(ctx, mirror.file, maxPages, h, refs, objs, nil)
+			db, pages, err := d.finishCatchUp(ctx, mirror.file, maxPages, h, s, nil)
 			if _, held := errors.AsType[*Residue](err); err == nil || held || ctx.Err() != nil {
 				return db, pages, err
 			}
@@ -368,15 +379,30 @@ func (d *DB) CatchUpCopy(ctx context.Context, stagePath string, mirror *Mirror, 
 	}
 	err = copyFileCtx(ctx, dst, src)
 	err = errors.Join(err, src.Close())
-	return d.finishCatchUp(ctx, dst, maxPages, h, refs, objs, err)
+	return d.finishCatchUp(ctx, dst, maxPages, h, s, err)
 }
 
-func (d *DB) applySuffix(ctx context.Context, dst *os.File, h *head.Head, refs []head.Ref, objs []io.ReaderAt) (Image, []uint32, error) {
+func (d *DB) applySuffix(ctx context.Context, dst *os.File, h *head.Head, s Suffix) (Image, []uint32, error) {
 	img := d.pub
-	pages := make([]uint32, len(refs))
-	for i, ref := range refs {
+	pages := make([]uint32, len(s.refs))
+	for i, ref := range s.refs {
 		var err error
-		if img, pages[i], err = apply(ctx, dst, img, ref, objs[i], i == 0); err != nil {
+		if s.commits == nil {
+			// In-place replay still verifies the entire object before writing.
+			img, pages[i], err = apply(ctx, dst, img, ref, s.objs[i], i == 0)
+		} else {
+			sg := spoolGuard(s.objs[i], ref.Bytes)
+			img, pages[i], err = applyGuarded(ctx, dst, img, ref, sg, i == 0, func(p uint32) error {
+				if p != s.commits[i] {
+					return fmt.Errorf("%w: spool commit changed", ErrCorrupt)
+				}
+				return nil
+			})
+			if err != nil && sg.srcErr != nil {
+				err = fmt.Errorf("%w: %v", ErrCorrupt, err)
+			}
+		}
+		if err != nil {
 			return Image{}, nil, err
 		}
 	}
@@ -388,12 +414,12 @@ func (d *DB) applySuffix(ctx context.Context, dst *os.File, h *head.Head, refs [
 
 // The in-place and staged paths admit exactly the same images. Finish the
 // copy, if any, before changing a page. Always close the file on failure.
-func (d *DB) finishCatchUp(ctx context.Context, dst *os.File, maxPages uint32, h *head.Head, refs []head.Ref, objs []io.ReaderAt, err error) (*DB, []uint32, error) {
+func (d *DB) finishCatchUp(ctx context.Context, dst *os.File, maxPages uint32, h *head.Head, s Suffix, err error) (*DB, []uint32, error) {
 	stagePath := dst.Name()
 	var img Image
 	var pages []uint32
 	if err == nil {
-		img, pages, err = d.applySuffix(ctx, dst, h, refs, objs)
+		img, pages, err = d.applySuffix(ctx, dst, h, s)
 	}
 	if err = errors.Join(err, dst.Close()); err != nil {
 		return nil, nil, errors.Join(err, removeFiles(stagePath))
@@ -497,7 +523,14 @@ func (d *DB) check(h *head.Head, fullCheck bool) error {
 // of every page written in [a..b] and every page it grows by, so the result
 // is the image at b (D21).
 func apply(ctx context.Context, f *os.File, img Image, ref head.Ref, r io.ReaderAt, overlay bool) (Image, uint32, error) {
-	dec, err := openObject(r, ref)
+	commit, err := checkObject(r, ref)
+	if err != nil {
+		return img, 0, err
+	}
+	dec, err := decodeHeader(objectReader(r, int64(ref.Bytes)), ref)
+	if err == nil && dec.Header().Commit != commit {
+		err = fmt.Errorf("%w: spool commit changed", ErrCorrupt)
+	}
 	if err != nil {
 		return img, 0, err
 	}
@@ -505,7 +538,10 @@ func apply(ctx context.Context, f *os.File, img Image, ref head.Ref, r io.Reader
 }
 
 func applyStream(ctx context.Context, f *os.File, img Image, ref head.Ref, r io.Reader, grow func(uint32) error) (Image, uint32, error) {
-	sg := newStreamGuard(r, ref.Bytes)
+	return applyGuarded(ctx, f, img, ref, newStreamGuard(r, ref.Bytes), false, grow)
+}
+
+func applyGuarded(ctx context.Context, f *os.File, img Image, ref head.Ref, sg *streamGuard, overlay bool, grow func(uint32) error) (Image, uint32, error) {
 	dec, err := decodeHeader(sg, ref)
 	if err != nil {
 		return img, 0, sg.classify(err)
@@ -517,7 +553,7 @@ func applyStream(ctx context.Context, f *os.File, img Image, ref head.Ref, r io.
 			return img, 0, err
 		}
 	}
-	next, carried, err := applyDecoder(ctx, f, img, ref, dec, false)
+	next, carried, err := applyDecoder(ctx, f, img, ref, dec, overlay)
 	if err != nil {
 		if sg.srcErr != nil {
 			return img, 0, sg.srcErr
@@ -564,7 +600,7 @@ func applyDecoder(ctx context.Context, f *os.File, img Image, ref head.Ref, dec 
 		if err == io.EOF {
 			break
 		}
-		if err != nil { // the bytes matched their SHA-256: what fails to decode is corrupt
+		if err != nil { // the caller separates I/O failures from invalid frames
 			err = fmt.Errorf("%w: %v", ErrCorrupt, err)
 		} else {
 			err = ctx.Err()
@@ -763,29 +799,32 @@ func spoolGuard(r io.ReaderAt, n uint64) *streamGuard {
 	return newStreamGuard(io.NewSectionReader(r, 0, int64(n)+1), n)
 }
 
-// openObject verifies every frame boundary, length and SHA-256 before
-// opening a decoder for a caller that can modify the database in place.
-func openObject(r io.ReaderAt, ref head.Ref) (*ltx.Decoder, error) {
+func checkObject(r io.ReaderAt, ref head.Ref) (uint32, error) {
 	if ref.Bytes > head.MaxObjectBytes {
-		return nil, fmt.Errorf("%w: object of %d bytes", ErrCorrupt, ref.Bytes)
+		return 0, fmt.Errorf("%w: object of %d bytes", ErrCorrupt, ref.Bytes)
 	}
 	sg := spoolGuard(r, ref.Bytes)
-	for i := -1; ; i++ {
+	// Decode the commit from the same bytes whose digest we check below.
+	dec, err := decodeHeader(sg.br, ref)
+	if err != nil {
+		return 0, err
+	}
+	for i := 0; ; i++ {
 		size, err := frameSize(sg.br, i)
 		if err == nil {
 			_, err = sg.br.Discard(size)
 		}
 		if err != nil {
-			return nil, fmt.Errorf("%w: %v", ErrCorrupt, err)
+			return 0, fmt.Errorf("%w: %v", ErrCorrupt, err)
 		}
 		if size == ltx.PageHeaderSize {
 			break
 		}
 	}
 	if err := sg.verify(ref); err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrCorrupt, err)
+		return 0, fmt.Errorf("%w: %v", ErrCorrupt, err)
 	}
-	return decodeHeader(objectReader(r, int64(ref.Bytes)), ref)
+	return dec.Header().Commit, nil
 }
 
 func decodeHeader(r io.Reader, ref head.Ref) (*ltx.Decoder, error) {

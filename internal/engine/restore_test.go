@@ -28,12 +28,20 @@ func TestCatchUpCopyFileSpool(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer spool.Close()
-	if _, err := spool.Write(append(f.objs[1], 0)); err != nil {
+	if _, err := spool.Write(f.objs[1]); err != nil {
 		t.Fatal(err)
+	}
+	checked := checkedSuffix(t, f.head.Deltas, []io.ReaderAt{spool})
+	// Grow the spool after preflight. Both replay and a fresh check must reject it.
+	if _, err := spool.Write([]byte{0}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := CheckObjects(f.head.Deltas, []io.ReaderAt{spool}); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("extra byte: %v", err)
 	}
 	path := filepath.Join(f.dir, "staged")
 	stage := func(ctx context.Context) (*DB, []uint32, error) {
-		return live.CatchUpCopy(ctx, path, nil, 1000, &f.head, f.head.Deltas, []io.ReaderAt{spool})
+		return live.CatchUpCopy(ctx, path, nil, 1000, &f.head, checked)
 	}
 	canceled, cancel := context.WithCancel(bg)
 	cancel()
@@ -61,6 +69,17 @@ func TestCatchUpCopyFileSpool(t *testing.T) {
 	}
 	if scalar(t, live.conn, "SELECT count(*) FROM t") != "0" || scalar(t, next.conn, "SELECT length(v) FROM t") != "90000" {
 		t.Fatal("unexpected live or staged image")
+	}
+	// A local spool error cannot trigger a destructive in-place retry.
+	if err := spool.Close(); err != nil {
+		t.Fatal(err)
+	}
+	path = filepath.Join(f.dir, "closed")
+	if _, _, err := stage(bg); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("closed spool: %v", err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("stage retained on read failure: %v", err)
 	}
 }
 
@@ -259,7 +278,7 @@ func TestCatchUpCopyRecoversBadMirror(t *testing.T) {
 	f.mutate(t, "INSERT INTO t VALUES (1)")
 	f.publish(t, false)
 	live := f.restore(t)
-	m, err := retired.Mirror(bg, &f.head, f.head.Deltas, readers(f.objs[1:]))
+	m, err := retired.Mirror(bg, &f.head, checkedSuffix(t, f.head.Deltas, readers(f.objs[1:])))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -276,7 +295,7 @@ func TestCatchUpCopyRecoversBadMirror(t *testing.T) {
 	f.mutate(t, "UPDATE t SET v=2")
 	f.publish(t, false)
 	stage := filepath.Join(f.dir, "stage")
-	next, _, err := live.CatchUpCopy(bg, stage, m, 1000, &f.head, f.head.Deltas[1:], readers(f.objs[2:]))
+	next, _, err := live.CatchUpCopy(bg, stage, m, 1000, &f.head, checkedSuffix(t, f.head.Deltas[1:], readers(f.objs[2:])))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -437,12 +456,30 @@ func TestReplayIdenticalPage(t *testing.T) {
 func TestReplayCompactedOverlap(t *testing.T) {
 	f, _ := compactSpool(t)
 	live := f.restore(t)
+	old := f.restore(t)
 	f.mutate(t, "UPDATE t SET v=2 WHERE rowid=1")
 	f.publish(t, false)
 	var buf bytes.Buffer
 	o, err := Compact(bg, &buf, f.head.Deltas, readers(f.objs[1:]))
 	if err != nil {
 		t.Fatal(err)
+	}
+	checked := checkedSuffix(t, []head.Ref{o.Ref}, []io.ReaderAt{bytes.NewReader(buf.Bytes())})
+	staged, counts, err := live.CatchUpCopy(bg, filepath.Join(f.dir, "overlap"), nil, 1000, &f.head, checked)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer staged.Discard()
+	if len(counts) != 1 || counts[0] != o.Pages || staged.Published() != f.d.Published() {
+		t.Fatalf("staged overlap: %+v %v", staged.Published(), counts)
+	}
+	mirror, err := old.Mirror(bg, &f.head, checked)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mirror.Discard()
+	if mirror.Image != staged.Published() {
+		t.Fatalf("mirrored overlap: %+v", mirror.Image)
 	}
 	pages, err := live.CatchUp(bg, 1000, &f.head, []head.Ref{o.Ref}, []io.ReaderAt{bytes.NewReader(buf.Bytes())})
 	if err != nil || len(pages) != 1 || pages[0] != o.Pages || live.Published() != f.d.Published() {
