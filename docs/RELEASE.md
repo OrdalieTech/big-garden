@@ -1,3 +1,13 @@
+# Release v0.8.6 (2026-12-29)
+
+Staged recovery and spare-copy refresh now reuse the information verified during preflight. Together they read the local delta three times instead of five. Each replay still checks the commit size before writing and verifies the decoded content against its digest. The storage format and remote request counts are unchanged.
+
+Two additional fields in `Stats` expose work a short-lived writer can interrupt. `CompactionReadBytes` counts downloaded input even if publication fails. `PendingMaintenance` counts queued and running post-write tasks. Close still cancels outstanding work. See D58 and D59.
+
+In 480 paired local runs both images matched byte for byte. An 8.49 MB file-backed update took a median 128.60 ms across 48 pairs, down from 136.39 ms. Small in-memory updates varied. At 67 KB the median rose from 1.94 to 2.03 ms. These timings exclude the remote download.
+
+The footprint check counts 9,908 production lines against the 8,300 target, up from 9,866. All other footprint checks passed. The race tests remain sensitive to scheduling. During six paired repetitions on this host the slow-republish test missed its deadline three times on each version. The warm-restart test missed once on the prior version and passed six times here. Both tests passed on the full sealed rerun without changing their deadlines.
+
 # Release v0.8.5 (2026-12-28)
 
 Warm databases over 1 GiB now verify separately from smaller ones on nodes configured for a single recovery, using a shared checksum pace. Canceled checks can leave the queue promptly. Every image still requires verification. The public API, recovery capacity and storage format are unchanged. See D57.

@@ -21,6 +21,8 @@ type Stats struct {
 	CASAttempts, CASConflicts, AmbiguousPuts                   uint64
 	Snapshots, Compactions, Collections, CollectedObjects      uint64
 	SnapshotBytes, CompactionInputBytes, CompactionOutputBytes uint64
+	CompactionReadBytes                                        uint64 // fetched input including abandoned attempts, before any storage framing
+	PendingMaintenance                                         int64  // queued and running post-write steps, including their collection
 	CollectedBytes, UploadedBytes, DownloadedBytes             uint64
 	ResidentEntities, QueuedRequests, InflightStorage          int64
 	CacheBytes, StagingBytes                                   int64
@@ -44,6 +46,8 @@ type counters struct {
 	unknown, ownerChanges, activations, activationFailures, corruptions                        atomic.Uint64
 	snapshots, compactions, collections, collected                                             atomic.Uint64
 	snapshotBytes, compactionIn, compactionOut, collectedBytes                                 atomic.Uint64
+	compactionRead                                                                             atomic.Uint64
+	pendingMaintenance                                                                         atomic.Int64
 	batches                                                                                    [maxBatch]atomic.Uint64
 	warmHits, catchUps, activationBytes, warmEvictions, staleHeads, reusedCatchUps             atomic.Uint64
 }
@@ -124,6 +128,7 @@ func (n *Node) Stats() Stats {
 		Corruptions: c.corruptions.Load(), Snapshots: c.snapshots.Load(), Compactions: c.compactions.Load(),
 		Collections: c.collections.Load(), CollectedObjects: c.collected.Load(), SnapshotBytes: c.snapshotBytes.Load(),
 		CompactionInputBytes: c.compactionIn.Load(), CompactionOutputBytes: c.compactionOut.Load(),
+		CompactionReadBytes: c.compactionRead.Load(), PendingMaintenance: c.pendingMaintenance.Load(),
 		CollectedBytes: c.collectedBytes.Load(), StagingBytes: n.staging.Load(), WarmHits: c.warmHits.Load(),
 		CatchUps: c.catchUps.Load(), ActivationBytes: c.activationBytes.Load(), WarmEvictions: c.warmEvictions.Load(),
 		StaleHeads: c.staleHeads.Load()}

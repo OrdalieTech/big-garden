@@ -140,6 +140,8 @@ type Stats struct {
 	CASAttempts, CASConflicts, AmbiguousPuts			uint64
 	Snapshots, Compactions, Collections, CollectedObjects		uint64
 	SnapshotBytes, CompactionInputBytes, CompactionOutputBytes	uint64
+	CompactionReadBytes						uint64
+	PendingMaintenance						int64
 	CollectedBytes, UploadedBytes, DownloadedBytes			uint64
 	ResidentEntities, QueuedRequests, InflightStorage		int64
 	CacheBytes, StagingBytes					int64

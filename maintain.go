@@ -4,7 +4,6 @@ import (
 	"context"
 	"os"
 	"slices"
-	"sync/atomic"
 	"time"
 
 	"github.com/OrdalieTech/big-garden/internal/engine"
@@ -24,8 +23,10 @@ func (n *Node) maintainLater(e *entity) {
 	}
 	n.wg.Add(1) // under n.mu with closed false: never concurrent with Close's Wait
 	e.refs++
+	n.counters.pendingMaintenance.Add(1)
 	go func() {
 		defer n.wg.Done()
+		defer n.counters.pendingMaintenance.Add(-1)
 		e.mu.Lock()
 		var ref, sweep *Ref
 		var job *snapJob
@@ -119,7 +120,7 @@ func (n *Node) maintain(e *entity, snapshot bool) bool {
 			return false
 		}
 		run := h.Deltas[i : i+fanout]
-		objs, done, err := n.objects(ctx, run, h, new(atomic.Uint64), false) // four at a time: the gate is held
+		objs, done, err := n.objects(ctx, run, h, &n.counters.compactionRead, false) // four at a time: the gate is held
 		defer done()
 		if err != nil {
 			return false

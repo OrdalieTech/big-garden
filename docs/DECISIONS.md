@@ -486,3 +486,11 @@ A copy of a resident used to read each downloaded delta three times. The initial
 Keep one checked sequence of references, readers and per-object commit sizes. Only a disposable stage or retired copy may reuse it. Each replay checks the commit size before writing and validates the bytes it actually decodes against the manifest, including the final digest. Discard a failed copy. A changed or unreadable local spool remains a corruption error so that a healthy resident stays in service. In-place updates retain their independent preflight. There is no change to the public API, published objects or the number of remote reads.
 
 Staging and refreshing the spare now require three full reads of the local delta instead of five. In 480 paired local runs both resulting images matched byte for byte. With an 8.49 MB file-backed delta, the median elapsed time across 48 pairs went from 136.39 to 128.60 ms. Small in-memory results varied. At 67 KB the median rose from 1.94 to 2.03 ms. These timings exclude the remote download.
+
+## D59. Count abandoned compaction reads and pending maintenance
+
+This amends the frozen API by adding two telemetry fields on the existing stats value. Types, methods and limits are unchanged. Consumers should use keyed literals when constructing stats in tests. No on-disk format changes.
+
+Closing a short-lived writer can interrupt work after it downloads every input and before it publishes a compacted head. Published input and output totals alone miss this cost. Reuse the existing download counter at the spool to count compaction payload bytes in `Stats.CompactionReadBytes`, including partial reads. The count excludes storage framing and does not change activation telemetry.
+
+`Stats.PendingMaintenance` covers scheduled post-write steps from enqueue through any collection they run, including time queued for the entity. It is an instantaneous gauge. It does not cover unrelated activity, guarantee successful publication or prevent a later enqueue. A writer that has stopped submitting work can use it to budget time before closing. Close, locking, commit acknowledgements and cancellation retain their previous behavior.
