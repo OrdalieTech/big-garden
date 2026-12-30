@@ -947,15 +947,17 @@ func (n *Node) dropCopy() bool {
 }
 
 // A second replay is only worthwhile for sparse changes to large files.
-// The stage reservation includes the initial and every intermediate
-// image. Reuse only if none is larger than the final one. Each discarded
-// non-lock page is then offset by at least one carried growth page.
+// For one delta, charge every page removed from the original tail.
+// For a chain, bound discarded pages by the carried growth frames only
+// when the final image is at least as large as every earlier image.
 func (n *Node) mirrorRoom(e *entity, size, need int64, pages []uint32) bool {
 	minimum, final := n.cfg.CatchUpCopyMinBytes, e.h.PageCount
-	if minimum <= 0 || int64(final)*head.PageSize < minimum || len(pages) == 0 || need != n.activationBytes(e.h) {
+	tail := need - n.activationBytes(e.h)
+	if minimum <= 0 || int64(final)*head.PageSize < minimum || len(pages) == 0 ||
+		tail < 0 || tail%head.PageSize != 0 || (tail > 0 && len(pages) != 1) {
 		return false
 	}
-	var carried uint64
+	carried := uint64(tail / head.PageSize)
 	for _, count := range pages {
 		carried += uint64(count)
 	}
@@ -971,11 +973,13 @@ func (n *Node) mirrorRoom(e *entity, size, need int64, pages []uint32) bool {
 		return false
 	}
 	_, used, _ := n.scan(time.Time{}, e)
-	if size > n.cacheRoom(used) {
+	// Keep the full retired file charged until truncation succeeds.
+	peak := max(size, e.bytes.Load())
+	if peak > n.cacheRoom(used) {
 		return false
 	}
 	n.mirroring = true
-	e.bytes.Store(size) // charge growth before extending the retired image
+	e.bytes.Store(peak)
 	return true
 }
 
@@ -983,7 +987,7 @@ func (n *Node) mirrorRoom(e *entity, size, need int64, pages []uint32) bool {
 // reservation cover both images until we transfer or free the latter.
 func (n *Node) retireStage(ctx context.Context, e *entity, old *engine.DB, need int64, pages []uint32, suffix engine.Suffix) {
 	size := e.db.Bytes()
-	if ctx.Err() == nil && n.mirrorRoom(e, size, need, pages) && n.mirror(ctx, e, old, need, suffix) {
+	if ctx.Err() == nil && n.mirrorRoom(e, size, need, pages) && n.mirror(ctx, e, old, size, need, suffix) {
 		return
 	}
 	err := old.Discard()
@@ -994,7 +998,7 @@ func (n *Node) retireStage(ctx context.Context, e *entity, old *engine.DB, need 
 	n.mu.Unlock()
 }
 
-func (n *Node) mirror(ctx context.Context, e *entity, old *engine.DB, need int64, suffix engine.Suffix) bool {
+func (n *Node) mirror(ctx context.Context, e *entity, old *engine.DB, size, need int64, suffix engine.Suffix) bool {
 	defer func() {
 		n.mu.Lock()
 		n.mirroring = false
@@ -1024,6 +1028,7 @@ func (n *Node) mirror(ctx context.Context, e *entity, old *engine.DB, need int64
 		return false
 	}
 	n.spare = &catchUpCopy{e, e.db, m, time.Now().Add(n.cfg.CatchUpCopyIdleTimeout)}
+	e.bytes.Store(size)
 	n.reserved += m.Info.Size() - need
 	return true
 }

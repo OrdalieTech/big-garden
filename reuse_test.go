@@ -126,8 +126,11 @@ func TestSparseSuffixFollowerReuse(t *testing.T) {
 		need   int64
 		frames []uint32
 	}{
-		{need + 4096, []uint32{1, 1}},                // intermediate image is larger
-		{need, []uint32{pages/32 + 1, pages/32 + 1}}, // combined replay exceeds budget
+		{need + int64(pages/16+1)*4096, []uint32{pages/16 + 1}}, // combined frames and retired tail
+		{need - 4096, []uint32{1}},                              // invalid peak
+		{need + 1, []uint32{1}},                                 // partial page
+		{need + 4096, []uint32{1, 1}},                           // intermediate image is larger
+		{need, []uint32{pages/32 + 1, pages/32 + 1}},            // combined replay exceeds budget
 		{need, []uint32{pages/8 + 1}},
 		{need, nil},
 	} {
@@ -700,5 +703,84 @@ func waitForSwapWriter(g *rwGate) bool {
 			return waiting
 		}
 		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestReuseSmallTruncation(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		rows         int
+		reuse, block bool
+	}{{"small", 1, true, false}, {"large", 12, false, false}, {"cleanup", 1, false, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			w, n, ref := repeatedReader(t, 4, true)
+			retired := advanceReader(t, w, n, ref, 1)
+			initial := n.Stats()
+			if initial.CatchUpCopyBytes == 0 {
+				t.Fatal("missing initial stage")
+			}
+			// A non-empty directory prevents both mirror admission and final cleanup.
+			hint := retired + ".warm.json"
+			if tc.block {
+				if err := os.Remove(hint); err != nil && !os.IsNotExist(err) {
+					t.Fatal(err)
+				}
+				if err := os.Mkdir(hint, 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(hint, "block"), nil, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := w.Update(bg, ref, newReq(t, "truncate", 1), func(tx *Tx) ([]byte, error) {
+				_, err := tx.Exec(bg, "DELETE FROM padding WHERE rowid>?", 32-tc.rows)
+				return nil, err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			e, err := n.enter(bg, ref.Key, nil, nil, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = n.syncFollower(bg, e, ref)
+			n.leave(e)
+			if err != nil {
+				t.Fatal(err)
+			}
+			read := func() {
+				t.Helper()
+				var count int
+				_, err := n.Read(bg, ref, 1, func(v *View) ([]byte, error) {
+					return nil, v.QueryRow(bg, "SELECT count(*) FROM padding", nil, &count)
+				})
+				if err != nil || count != 32-tc.rows {
+					t.Fatalf("rows %d, error %v", count, err)
+				}
+			}
+			read()
+			stats := n.Stats()
+			if stats.ReusedCatchUps != 1 || stats.StagingBytes != 0 || (stats.CatchUpCopyBytes > 0) != tc.reuse {
+				t.Fatalf("reused %d, idle %d, staging %d", stats.ReusedCatchUps, stats.CatchUpCopyBytes, stats.StagingBytes)
+			}
+			if tc.reuse {
+				delta := initial.CatchUpCopyBytes - stats.CatchUpCopyBytes
+				if delta <= 0 || initial.CacheBytes-stats.CacheBytes != 2*delta {
+					t.Fatalf("image shrank by %d, cached bytes by %d", delta, initial.CacheBytes-stats.CacheBytes)
+				}
+			}
+			if tc.block {
+				if err := os.Remove(filepath.Join(hint, "block")); err != nil {
+					t.Fatal(err)
+				}
+				n.sweepIdle(time.Now())
+				if charge, want := stats.CacheBytes-n.Stats().CacheBytes, initial.CacheBytes-initial.CatchUpCopyBytes; charge != want {
+					t.Fatalf("uncredited storage %d, want original image %d", charge, want)
+				}
+			}
+			if next := advanceReader(t, w, n, ref, 2); (next == retired) != tc.reuse {
+				t.Fatalf("reused retired path %v", next == retired)
+			}
+			read()
+		})
 	}
 }

@@ -1,3 +1,15 @@
+# Release v0.8.7 (2026-12-30)
+
+A follower can keep a staging copy after a single small truncation. It counts discarded pages and carried frames against the same strict replay limit and charges the peak file size through cleanup. Existing multi-delta limits still apply. In a local 32 MiB delete/update test the copy was reusable at 20 of 20 swaps, up from 10. Median bytes read and written by the process per pair fell from 67,070,502 to 543,288 on tmpfs. All live and spare images matched the writer. Process counters do not measure physical disk throughput.
+
+Concurrent read connections now own their policy state and retire after five idle minutes. A forced-discard test released all 96 readers that had remained reachable. After one eight-reader burst with a single continuing reader, private SQLite page caches fell from about 7.56 MB to 0.95 MB. Retired readers may need to reopen on a later burst. SQLite can defer closing file descriptors.
+
+Linux copies can advise the kernel to release previously cold source windows. They retain the first chunk, incomplete tail and pages already hot at the initial survey. On one 96 MiB ext4 fixture the resident source dropped from 24,522–24,580 pages to 8,388. All ten preloaded pages remained resident. The final two copies took 130 and 150 ms vs 123 and 135 ms before. Kernel advice is optional and a concurrent reader may have to reload a page.
+
+The public API, configuration, file formats and consistency rules are unchanged. The production line count is 9,950 against the 8,300 target, up from 9,908. All other footprint checks passed. In repeated runs under contention, the 80 ms read deadline test failed in 8 of 40 runs on each version. The deadline and assertions are unchanged.
+
+The full plain and sealed race runs passed across 14 tested packages each. Native tests, vet and six RustFS checks also passed.
+
 # Release v0.8.6 (2026-12-29)
 
 Staged recovery and spare-copy refresh now reuse the information verified during preflight. Together they read the local delta three times instead of five. Each replay still checks the commit size before writing and verifies the decoded content against its digest. The storage format and remote request counts are unchanged.
