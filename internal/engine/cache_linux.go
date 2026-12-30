@@ -71,7 +71,7 @@ type scanPages struct {
 	cold [checksumBlock / scanWindow]bool
 }
 
-func pacedPages(f *os.File, src io.Reader) io.Reader {
+func pacedPages(f *os.File, src io.Reader) *scanPages {
 	return &scanPages{src: src, stat: func(off, size int64) (unix.Cachestat_t, error) {
 		var s unix.Cachestat_t
 		err := unix.Cachestat(uint(f.Fd()), &unix.CachestatRange{Off: uint64(off), Len: uint64(size)}, &s, 0)
@@ -81,22 +81,48 @@ func pacedPages(f *os.File, src io.Reader) io.Reader {
 	}}
 }
 
+// A staging copy reads from a live database. Trim only full, previously
+// cold ranges behind the copy. A second handle can still read them.
+// Keep the first chunk and the short tail, as well as any hot window.
+func copyHints(f *os.File) func(int64) {
+	st, err := f.Stat()
+	if err != nil || st.Size() < 2*copyChunk {
+		return nil
+	}
+	return pacedPages(f, nil).copyProgress(st.Size())
+}
+
+func (h *scanPages) copyProgress(size int64) func(int64) {
+	var cold [copyChunk / scanWindow]bool
+	return func(copied int64) {
+		if h.stat == nil {
+			return
+		}
+		if !h.release(copied-copyChunk, cold[:]) || copied > size-copyChunk || !h.survey(copied, cold[:]) {
+			h.stat = nil
+		}
+	}
+}
+
+func (r *scanPages) survey(off int64, cold []bool) bool {
+	for i := range cold {
+		s, err := r.stat(off+int64(i)*scanWindow, scanWindow)
+		if err != nil {
+			return false
+		}
+		cold[i] = s.Cache == 0 && s.Dirty == 0 && s.Writeback == 0
+	}
+	return true
+}
+
 func (r *scanPages) Read(p []byte) (int, error) {
-	if r.stat == nil || len(p) != checksumBlock {
+	var next [checksumBlock / scanWindow]bool
+	if r.stat == nil || len(p) != checksumBlock || !r.survey(r.off+checksumBlock, next[:]) {
 		r.stat = nil
 		return r.src.Read(p)
 	}
-	var next [checksumBlock / scanWindow]bool
-	for i := range next {
-		s, e := r.stat(r.off+checksumBlock+int64(i)*scanWindow, scanWindow)
-		if e != nil {
-			r.stat = nil
-			return r.src.Read(p)
-		}
-		next[i] = s.Cache == 0 && s.Dirty == 0 && s.Writeback == 0
-	}
 	n, err := r.src.Read(p)
-	if n != checksumBlock || err != nil || !r.release() {
+	if n != checksumBlock || err != nil || !r.release(r.off, r.cold[:]) {
 		r.stat = nil
 	}
 	r.off += int64(n)
@@ -106,16 +132,16 @@ func (r *scanPages) Read(p []byte) (int, error) {
 
 // Merge adjacent windows. Some filesystems report no cached pages even
 // immediately after a read. Disable hints if the information is unreliable.
-func (r *scanPages) release() bool {
-	for i := 0; i < len(r.cold); i++ {
-		if !r.cold[i] {
+func (r *scanPages) release(startOff int64, cold []bool) bool {
+	for i := 0; i < len(cold); i++ {
+		if !cold[i] {
 			continue
 		}
 		start := i
-		for i+1 < len(r.cold) && r.cold[i+1] {
+		for i+1 < len(cold) && cold[i+1] {
 			i++
 		}
-		off, size := r.off+int64(start)*scanWindow, int64(i+1-start)*scanWindow
+		off, size := startOff+int64(start)*scanWindow, int64(i+1-start)*scanWindow
 		now, err := r.stat(off, size)
 		if err != nil || now.Cache == 0 {
 			return false

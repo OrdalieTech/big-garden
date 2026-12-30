@@ -440,20 +440,26 @@ func (d *DB) finishCatchUp(ctx context.Context, dst *os.File, maxPages uint32, h
 	return reopened, pages, nil
 }
 
+const copyChunk = dropWindowBytes / 2
+
 // copyFileCtx copies src into dst in 32 MiB chunks (allowing kernel
 // copy_file_range while honoring ctx cancellation between chunks).
 func copyFileCtx(ctx context.Context, dst, src *os.File) error {
-	const chunk = dropWindowBytes / 2
-	for copied := int64(0); ; copied += chunk {
+	release := copyHints(src)
+	for copied := int64(0); ; copied += copyChunk {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		// Trim only the staged copy. Leave the first and most recent
-		// chunks cached for the schema, metadata and pending delta.
-		if copied >= 4*chunk {
-			dropCopyWindow(dst, copied-3*chunk)
+		// Do not wrap either file. Let the kernel perform the copy.
+		if copied > 0 && release != nil {
+			release(copied)
 		}
-		_, err := io.CopyN(dst, src, chunk)
+		// Trim the staged copy. Leave the first and most recent
+		// chunks cached for the schema, metadata and pending delta.
+		if copied >= 4*copyChunk {
+			dropCopyWindow(dst, copied-3*copyChunk)
+		}
+		_, err := io.CopyN(dst, src, copyChunk)
 		if errors.Is(err, io.EOF) {
 			return nil
 		}

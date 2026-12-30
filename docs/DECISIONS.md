@@ -500,3 +500,9 @@ Closing a short-lived writer can interrupt work after it downloads every input a
 A cancelled or invalidated SQLite connection can leave the read pool before the database closes. A separate map keyed by the raw connection retained each discarded reader and its policy state until pool shutdown. Keep this state on a driver wrapper instead. Forward context, validation and reset calls and expose the underlying connection to SQLite's limit implementation. A replacement reader installs its own policy and limits. A temporary reader for an attached set follows the same rule.
 
 Preserve the eight-reader limit and let database/sql retire connections idle for five minutes. This releases private page caches after bursts. SQLite may defer closing file descriptors while other handles keep a file locked. A later request may have to reopen a reader. The idle timeout does not evict an entity or close a borrowed reader.
+
+## D61. Protect the file cache during staged copies
+
+On Linux, a copy can populate the page cache with a second image of a large database. Reuse the checksum reader's cache survey to identify 64 KiB windows with no resident, dirty or writeback pages ahead of each full 32 MiB source chunk. Recheck each contiguous candidate after copying. Advise the kernel that clean pages from these ranges may be discarded. Leave the first chunk, any short tail and windows already resident at survey time alone. Stop advising on missing or unreliable cache information. Other platforms keep the existing copy path.
+
+A concurrent reader may have touched a previously cold page during the copy. Cache advice can cost it a later fault. The advice changes neither file contents nor publication, verification or cancellation rules. Keep both file handles unwrapped so the kernel can still copy directly.

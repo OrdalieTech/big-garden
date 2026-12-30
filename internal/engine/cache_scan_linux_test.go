@@ -80,3 +80,64 @@ func TestPacedPages(t *testing.T) {
 		})
 	}
 }
+
+func TestCopyHints(t *testing.T) {
+	// Only full source chunks are surveyed. A resident 64 KiB window is
+	// protected even if the neighbouring pages are evicted before release.
+	const c, w = copyChunk, scanWindow
+	type span struct{ off, n int64 }
+	for _, tc := range []struct {
+		name string
+		want []span
+	}{
+		{"clean", []span{{c, 3 * w}, {c + 4*w, c - 4*w}, {2 * c, c}}},
+		{"resident", nil},
+		{"dirty", []span{{c, 3 * w}, {2 * c, c}}},
+		{"failed-survey", nil},
+		{"no-report", nil},
+		{"denied", []span{{c, 3 * w}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var reads int
+			var got []span
+			h := scanPages{stat: func(off, n int64) (unix.Cachestat_t, error) {
+				reads++
+				if off < c || off+n > 3*c {
+					t.Fatalf("measured header or short tail at %d", off)
+				}
+				if n == w {
+					if off == c+3*w || tc.name == "resident" {
+						return unix.Cachestat_t{Cache: 1}, nil
+					}
+					if off == c+13*w && tc.name == "failed-survey" {
+						return unix.Cachestat_t{}, unix.ENOSYS
+					}
+					return unix.Cachestat_t{}, nil
+				}
+				if tc.name == "no-report" {
+					return unix.Cachestat_t{}, nil
+				}
+				if off == c+4*w && tc.name == "dirty" {
+					return unix.Cachestat_t{Cache: 1, Writeback: 1}, nil
+				}
+				return unix.Cachestat_t{Cache: 1}, nil
+			}, drop: func(off, n int64) error {
+				got = append(got, span{off, n})
+				if tc.name == "denied" {
+					return unix.EPERM
+				}
+				return nil
+			}}
+			progress := h.copyProgress(3*c + 4096)
+			progress(c)
+			if reads == 0 || len(got) != 0 {
+				t.Fatal("expected survey only")
+			}
+			progress(2 * c)
+			progress(3 * c)
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("hints %v want %v", got, tc.want)
+			}
+		})
+	}
+}
