@@ -99,11 +99,45 @@ type DB struct {
 	main    *os.File        // read-only; holds the published image between checkpoints
 	pub     Image           // image of the main file (the last checkpointed, published state)
 
-	roMu    sync.Mutex
-	ro      *sql.DB  // concurrent read-only connection pool (opened lazily for ReadConcurrent)
-	roModes sync.Map // driver.Conn -> *roConnState
+	roMu sync.Mutex
+	ro   *sql.DB // concurrent read-only connection pool (opened lazily for ReadConcurrent)
 
 	SweepDue bool // a mutation changed files, or the epoch changed: Node.Sweep has work (D33)
+}
+
+// Keep the policy with the physical reader. A process-wide or per-DB
+// map keyed by driver.Conn would retain every interrupted, discarded
+// reader until the entire pool closed. Forward the optional interfaces
+// used by database/sql, including cancellation and session validation.
+type readDriver interface {
+	driver.Conn
+	driver.ConnBeginTx
+	driver.ConnPrepareContext
+	driver.ExecerContext
+	driver.QueryerContext
+	driver.Pinger
+	driver.SessionResetter
+	driver.Validator
+}
+
+type readConn struct {
+	readDriver
+	mode *roConnState
+}
+
+// sqlite.Limit needs the driver's original connection.
+func (c *readConn) Unwrap() driver.Conn { return c.readDriver }
+
+func readMode(conn *sql.Conn) (st *roConnState, err error) {
+	err = conn.Raw(func(dc any) error {
+		r, ok := dc.(*readConn)
+		if !ok || r.mode == nil {
+			return errors.New("engine: read-only connection missing mode flag")
+		}
+		st = r.mode
+		return nil
+	})
+	return
 }
 
 type roConnState struct {
@@ -709,7 +743,6 @@ type roConnector struct {
 	d      *sqlite.Driver
 	dsn    string
 	policy sqlite.AuthorizerFn
-	modes  *sync.Map
 }
 
 func (c roConnector) Connect(context.Context) (driver.Conn, error) {
@@ -718,12 +751,13 @@ func (c roConnector) Connect(context.Context) (driver.Conn, error) {
 		return nil, err
 	}
 	reg, ok := dc.(interface {
+		readDriver
 		sqlite.AuthorizerRegisterer
 		sqlite.HookRegisterer
 	})
 	if !ok {
 		dc.Close()
-		return nil, errors.New("engine: driver connection lacks authorizer or hooks")
+		return nil, errors.New("engine: incomplete read-only driver connection")
 	}
 	st := &roConnState{}
 	reg.RegisterCommitHook(func() int32 { return 1 })
@@ -736,8 +770,7 @@ func (c roConnector) Connect(context.Context) (driver.Conn, error) {
 		dc.Close()
 		return nil, err
 	}
-	c.modes.Store(dc, st)
-	return dc, nil
+	return &readConn{reg, st}, nil
 }
 
 func (c roConnector) Driver() driver.Driver { return c.d }
@@ -749,9 +782,12 @@ func (d *DB) readPool() *sql.DB {
 		return d.ro
 	}
 	dsn := (&url.URL{Scheme: "file", OmitHost: true, Path: d.path, RawQuery: "mode=ro&" + d.drv.roParams()}).String()
-	ro := sql.OpenDB(roConnector{d: d.drv.sqlite, dsn: dsn, policy: policy(read, d.modules), modes: &d.roModes})
+	ro := sql.OpenDB(roConnector{d: d.drv.sqlite, dsn: dsn, policy: policy(read, d.modules)})
 	ro.SetMaxOpenConns(8)
 	ro.SetMaxIdleConns(8)
+	// An active entity can outlive a burst by hours. Let spare readers
+	// retire along with their private page caches.
+	ro.SetConnMaxIdleTime(5 * time.Minute)
 	d.ro = ro
 	return ro
 }
@@ -766,12 +802,7 @@ func (d *DB) CloseReaders() error {
 	if ro == nil {
 		return nil
 	}
-	err := ro.Close()
-	d.roModes.Range(func(k, _ any) bool {
-		d.roModes.Delete(k)
-		return true
-	})
-	return err
+	return ro.Close()
 }
 
 // ReadConcurrent runs fn on a pooled read-only connection inside a read
@@ -782,15 +813,8 @@ func (d *DB) ReadConcurrent(ctx context.Context, fn func(*View) ([]byte, error))
 		return nil, err
 	}
 	defer conn.Close()
-	var st *roConnState
-	if err := conn.Raw(func(dc any) error {
-		v, ok := d.roModes.Load(dc)
-		if !ok {
-			return errors.New("engine: read-only connection missing mode flag")
-		}
-		st = v.(*roConnState)
-		return nil
-	}); err != nil {
+	st, err := readMode(conn)
+	if err != nil {
 		return nil, err
 	}
 	if !st.limited.Load() {
@@ -829,8 +853,7 @@ const MaxAttached = 10
 // connection is closed when ReadAttached returns.
 func (d *Driver) ReadAttached(ctx context.Context, files map[string]string, fn func(*View) ([]byte, error)) (result []byte, err error) {
 	readPolicy := policy(read, d.modules)
-	var modes sync.Map
-	db := sql.OpenDB(roConnector{d: d.sqlite, dsn: ":memory:?" + d.roParams(), modes: &modes,
+	db := sql.OpenDB(roConnector{d: d.sqlite, dsn: ":memory:?" + d.roParams(),
 		policy: func(a sqlite.AuthorizerActionCode, a1, a2, db, tv string) sqlite.AuthorizerReturnCode {
 			if _, ok := files[db]; ok {
 				db = "main"
@@ -843,8 +866,10 @@ func (d *Driver) ReadAttached(ctx context.Context, files map[string]string, fn f
 		return nil, err
 	}
 	defer func() { err = withCleanup(err, conn.Close()) }()
-	var st *roConnState
-	modes.Range(func(_, v any) bool { st = v.(*roConnState); return false })
+	st, err := readMode(conn)
+	if err != nil {
+		return nil, err
+	}
 	st.libMode.Store(true)
 	for _, alias := range slices.Sorted(maps.Keys(files)) {
 		if _, err := conn.ExecContext(ctx, `ATTACH DATABASE ? AS "`+alias+`"`, fileDSN(files[alias], "ro")); err != nil {

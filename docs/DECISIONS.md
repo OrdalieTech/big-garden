@@ -494,3 +494,9 @@ This amends the frozen API by adding two telemetry fields on the existing stats 
 Closing a short-lived writer can interrupt work after it downloads every input and before it publishes a compacted head. Published input and output totals alone miss this cost. Reuse the existing download counter at the spool to count compaction payload bytes in `Stats.CompactionReadBytes`, including partial reads. The count excludes storage framing and does not change activation telemetry.
 
 `Stats.PendingMaintenance` covers scheduled post-write steps from enqueue through any collection they run, including time queued for the entity. It is an instantaneous gauge. It does not cover unrelated activity, guarantee successful publication or prevent a later enqueue. A writer that has stopped submitting work can use it to budget time before closing. Close, locking, commit acknowledgements and cancellation retain their previous behavior.
+
+## D60. Keep reader state local to the physical connection
+
+A cancelled or invalidated SQLite connection can leave the read pool before the database closes. A separate map keyed by the raw connection retained each discarded reader and its policy state until pool shutdown. Keep this state on a driver wrapper instead. Forward context, validation and reset calls and expose the underlying connection to SQLite's limit implementation. A replacement reader installs its own policy and limits. A temporary reader for an attached set follows the same rule.
+
+Preserve the eight-reader limit and let database/sql retire connections idle for five minutes. This releases private page caches after bursts. SQLite may defer closing file descriptors while other handles keep a file locked. A later request may have to reopen a reader. The idle timeout does not evict an entity or close a borrowed reader.
