@@ -514,3 +514,11 @@ D46 and D52 can discard the spare after a file shrinks by a single page. The nex
 Keep the larger of the old and new resident charges through replay and cleanup. After success transfer the settled live and spare sizes together under the node lock. A failed unlink keeps the peak charge until cleanup succeeds. The existing switch, minimum file size, recovery slot, headroom, timeouts, file identity, checksum and reader drain rules all still apply. No new configuration, persistent format, object writes or consistency changes.
 
 `TestReuseSmallTruncation` verifies the next swap, exact cached size, visible values, a large deletion and a failed cleanup. `TestSparseSuffixFollowerReuse` also rejects a small tail and small carried set whose combined work exceeds the bound.
+
+## D63. Keep an unchanged warm file when a read expires during its checksum
+
+A read could claim a parked file, finish the full checksum and lose the file when SQLite opened with the expired context. The next read then downloaded the entire snapshot. If the file needed no replay, matched the head and closed successfully, check for cancellation before opening SQLite. Return the canceled read without invoking its callback or downloading objects. Restore the warm name with a hard link only if a peer has not replaced it. A failed link loses the optimization. Remove the private name and keep any failed cleanup charged.
+
+Only a hint survives. A late claim stays outside the index. The current node with an indexed claim keeps its byte charge and omits the shortcut for stale attachment. A retry checks the current head and goes through ordinary activation. A restart uses the existing warm index and read policies. The checksum still runs to completion. A failed checksum, a replay or an error after SQLite starts opening the file cannot take this path.
+
+The change adds 22 nonblank, noncomment production lines to the existing overrun without changing the budget, public API, formats or ownership rules.

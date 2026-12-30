@@ -835,6 +835,9 @@ func (w *warmFile) replayPages(refs []head.Ref) []uint32 {
 // means activate cold.
 func (n *Node) warmRestore(ctx context.Context, e *entity, h *head.Head, forRead bool, grow func(uint32) error) (*engine.DB, []uint32, error) {
 	path := filepath.Join(n.dir, head.NewID().String()+".db")
+	if forRead && ctx.Err() != nil {
+		return nil, nil, storeError(ctx.Err())
+	}
 	w, indexed := n.claimWarm(e.key, path)
 	if !indexed {
 		if ctx.Err() != nil {
@@ -874,6 +877,23 @@ func (n *Node) warmRestore(ctx context.Context, e *entity, h *head.Head, forRead
 		}
 		if err == nil {
 			db, p, err := engine.Restore(ctx, n.drv, path, n.maxPages(), h, objs, &w.Image)
+			if forRead && errors.Is(err, engine.ErrWarmInterrupted) {
+				// Return only the untouched file. A peer can have parked
+				// a replacement during the scan. Never overwrite it.
+				hash := filepath.Base(head.EntityDir(e.key))
+				n.wmu.Lock()
+				if os.Link(path, filepath.Join(n.warmDir, hash)+".db") == nil && indexed {
+					w.Head = nil // require a full restore gate, even for stale readers
+					n.warmPut(hash, w)
+				}
+				n.wmu.Unlock()
+				if cleanup := engine.DiscardCacheFiles(path); cleanup != nil {
+					n.mu.Lock()
+					n.chargeCleanup(cleanup, int64(h.PageCount)*head.PageSize)
+					n.mu.Unlock()
+				}
+				return nil, nil, engineError(err)
+			}
 			if errors.Is(err, engine.ErrPinned) {
 				n.unclaimWarm(e.key, path, w)
 				return nil, nil, newError(CodeCapacity, "warm image pinned during catch-up", err)

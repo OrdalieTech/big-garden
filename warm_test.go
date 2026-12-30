@@ -1386,3 +1386,111 @@ func TestTakeoverRestoreLost(t *testing.T) {
 		t.Fatalf("claimed route survived deletion: %+v", pe)
 	}
 }
+
+// Interrupt the first context check after the claim, without racing a
+// timer against the checksum or requiring a large fixture.
+type cancelAfterClaim struct {
+	context.Context
+	path   string
+	cancel context.CancelFunc
+}
+
+func (c cancelAfterClaim) Done() <-chan struct{} {
+	if _, err := os.Lstat(c.path); os.IsNotExist(err) {
+		c.cancel()
+	}
+	return c.Context.Done()
+}
+
+func (c cancelAfterClaim) Err() error {
+	c.Done()
+	return c.Context.Err()
+}
+
+func TestWarmReadCanceledAfterClaim(t *testing.T) {
+	for _, mode := range []string{"retry", "damaged after cancel", "late", "restart", "advanced", "peer", "pre-canceled"} {
+		t.Run(mode, func(t *testing.T) {
+			mem, owner, n, ref, stable := warmStableRow(t, false)
+			dir := n.cfg.CacheDir
+			path := filepath.Join(n.warmDir, filepath.Base(head.EntityDir(ref.Key))+".db")
+			if mode == "late" {
+				readAll(t, n, ref)
+				peer := warmNode(t, mem, "peer", dir, nil)
+				if err := n.Close(bg); err != nil {
+					t.Fatal(err)
+				}
+				n = peer
+			}
+			before, seq := n.Stats(), lastSeq(mem)
+			ctx, cancel := context.WithCancel(bg)
+			defer cancel()
+			if mode == "pre-canceled" {
+				cancel()
+			}
+			interrupt := cancel
+			if mode == "peer" {
+				// Another process parked a replacement in the meantime.
+				interrupt = func() {
+					cancel()
+					if err := os.WriteFile(path, []byte("peer"), 0600); err != nil {
+						t.Error(err)
+					}
+				}
+			}
+			_, err := n.Read(cancelAfterClaim{ctx, path, interrupt}, ref, 1, func(*View) ([]byte, error) {
+				t.Fatal("canceled read called back")
+				return nil, nil
+			})
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("read: %v", err)
+			}
+			if mode == "peer" {
+				if string(mustRead(t, path)) != "peer" || n.Stats().WarmEntities != 0 {
+					t.Fatal("overwrote or claimed the peer's file")
+				}
+				return
+			}
+			if _, err := os.Stat(path); err != nil {
+				t.Fatalf("canceled read lost warm file: %v", err)
+			}
+			if s := n.Stats(); s.WarmBytes != before.WarmBytes || s.CacheBytes != before.CacheBytes || s.Activations != 0 || objectGets(mem, seq) != 0 {
+				t.Fatalf("canceled read changed cache or activated: %+v", s)
+			}
+			switch mode {
+			case "restart":
+				if err := n.Close(bg); err != nil {
+					t.Fatal(err)
+				}
+				n = warmNode(t, mem, "reader", dir, nil)
+			case "advanced":
+				writeN(t, owner, ref, 0, 1)
+				wantRows(t, n, ref, 1)
+				if s := n.Stats(); s.WarmHits != 0 || s.CatchUps != 1 || s.OwnerChanges != 0 {
+					t.Fatalf("retry failed to follow new head: %+v", s)
+				}
+				return
+			case "damaged after cancel":
+				if n.hasWarmHead(ref.Key, ref.Incarnation) {
+					t.Fatal("interrupted claim available for unchecked attachment")
+				}
+				data := mustRead(t, path)
+				i := bytes.Index(data, []byte(stable))
+				if i < 0 {
+					t.Fatal("missing row in fixture")
+				}
+				data[i] ^= 1
+				if err := os.WriteFile(path, data, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var got string
+			_, err = n.Read(bg, ref, 1, func(v *View) ([]byte, error) {
+				return nil, v.QueryRow(bg, "SELECT v FROM stable", nil, &got)
+			})
+			damage := mode == "damaged after cancel"
+			if err != nil || got != stable || (objectGets(mem, seq) > 0) != damage || (n.Stats().WarmHits == 1) == damage {
+				t.Fatalf("retry: %q, err=%v, GETs=%d, warm hits=%d", got, err, objectGets(mem, seq), n.Stats().WarmHits)
+			}
+		})
+	}
+}

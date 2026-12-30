@@ -27,6 +27,10 @@ import (
 // reading it (M0), so no frame is decoded before this bound is checked.
 const maxFrame = pageSize + pageSize/255 + 16
 
+// ErrWarmInterrupted leaves the unchanged file at path for the caller.
+// Its checksum matched the head, but SQLite has not checked it.
+var ErrWarmInterrupted = errors.New("engine: interrupted before warm open")
+
 // Restore reconstructs the image named by h into a new file at path, which
 // must not exist, then opens and checks it (PROTOCOL §4 steps 4–7). objs
 // holds the snapshot followed by every delta of h, in order. With from set
@@ -144,6 +148,9 @@ func restore(ctx context.Context, drv *Driver, path string, maxPages uint32, h *
 	}
 	if err = errors.Join(err, f.Close()); err != nil {
 		return nil, nil, errors.Join(err, removeFiles(path))
+	}
+	if from != nil && len(refs) == 0 && ctx.Err() != nil {
+		return nil, nil, errors.Join(ErrWarmInterrupted, ctx.Err())
 	}
 	if d, err = open(ctx, drv, path, maxPages); err != nil {
 		return nil, nil, errors.Join(err, removeFiles(path))

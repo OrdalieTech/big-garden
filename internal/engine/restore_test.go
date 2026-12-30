@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"testing"
 	"testing/iotest"
+	"time"
 
 	"github.com/OrdalieTech/big-garden/internal/head"
 	"github.com/superfly/ltx"
@@ -525,4 +526,40 @@ func TestSnapshotFileBlocks(t *testing.T) {
 	if _, err := SnapshotFile(io.Discard, bytes.NewReader(bad), image); !errors.Is(err, ErrCorrupt) {
 		t.Errorf("damaged copy: %v", err)
 	}
+}
+
+// A canceled context cannot mask a bad checksum or make an interrupted
+// overlay reusable. Only an untouched image matching the head survives.
+func TestWarmInterruptedBeforeOpen(t *testing.T) {
+	f := newFixture(t, 1000)
+	f.mutate(t, "CREATE TABLE t(v)")
+	f.publish(t, true)
+	from, h := f.d.Published(), f.head
+	data, err := os.ReadFile(f.d.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithDeadline(bg, time.Time{})
+	defer cancel()
+	path := filepath.Join(f.dir, "claim")
+	check := func(target *head.Head, objs []io.ReaderAt, want error, keep bool) {
+		t.Helper()
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		d, _, err := Restore(ctx, plain, path, 1000, target, objs, &from)
+		if d != nil || !errors.Is(err, want) || errors.Is(err, ErrWarmInterrupted) != keep {
+			t.Fatalf("restore: db=%v err=%v, want %v, keep=%t", d, err, want, keep)
+		}
+		if _, err := os.Stat(path); (keep && err != nil) || (!keep && !os.IsNotExist(err)) {
+			t.Fatalf("claim after failure: %v, keep=%t", err, keep)
+		}
+	}
+	check(&h, nil, context.DeadlineExceeded, true)
+	data[len(data)-1] ^= 1
+	check(&h, nil, ErrCorrupt, false)
+	data[len(data)-1] ^= 1
+	f.mutate(t, "INSERT INTO t VALUES (1)")
+	f.publish(t, false)
+	check(&f.head, readers(f.objs[1:]), context.DeadlineExceeded, false)
 }
