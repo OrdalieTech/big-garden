@@ -1,3 +1,9 @@
+# Release v0.8.9 (2026-12-31)
+
+A canceled concurrent read can interrupt the client just after SQLite has begun the read transaction. On v0.8.8, a timing probe reproduced this and the next 64 reads on the same connection failed. Big Garden now discards the connection when either BEGIN or ROLLBACK fails. A callback error followed by a clean rollback still permits reuse. Public APIs, storage formats, query results and snapshot boundaries are unchanged.
+
+Tests inject failures on both boundaries. Four runs of the timing probe completed 64,000 attempts with 109 cancellations and no subsequent lease failure. The full plain and sealed race suites passed on rerun across 14 packages each. Earlier runs under CPU contention missed short deadlines in two stale-read tests. The native suite, vet and six RustFS packages passed. The production line count remains above target at 9,983 against 8,300, up from 9,982. No application-wide latency gain is inferred.
+
 # Release v0.8.8 (2026-12-31)
 
 A canceled read can leave a verified warm file available for the next reader. This applies only before SQLite starts opening an unchanged file, after verification and a clean close. Recovery preserves a peer's newer file. The next reader must complete the usual checks. The regression test reproduces losing the file on v0.8.7 and verifies a retry without downloading a snapshot.

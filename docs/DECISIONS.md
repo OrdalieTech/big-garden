@@ -537,3 +537,15 @@ For a reversible reservation (a rollout that can be cancelled), the owner can in
 The existing sweeper handles both signals without a new goroutine.
 Read and update work in progress still drains normally. Resumption does
 not authorize reuse of any discarded or unverifiable file.
+
+## D65. Retire a reader if a transaction boundary fails
+
+A request can be canceled after SQLite entered a transaction but before
+the driver reports success. A failed rollback also leaves the connection
+state uncertain. Reusing the connection can fail the next read before
+its callback runs, even with a new context and a valid database.
+
+If either boundary fails in a pooled concurrent read, discard that
+connection through database/sql. Preserve the request or cleanup error.
+A callback error with a successful rollback does not invalidate a reader.
+This changes neither snapshot checks nor the subset a read may observe.

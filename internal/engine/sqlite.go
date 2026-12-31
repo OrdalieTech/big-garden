@@ -823,18 +823,21 @@ func (d *DB) ReadConcurrent(ctx context.Context, fn func(*View) ([]byte, error))
 		}
 		st.limited.Store(true)
 	}
-	st.libMode.Store(true)
-	_, err = conn.ExecContext(ctx, "BEGIN")
-	st.libMode.Store(false)
-	if err != nil {
+	// Cancellation can race a successful BEGIN. Neither boundary may
+	// return a connection of unknown transaction state to the pool.
+	tx := func(ctx context.Context, stmt string) error {
+		st.libMode.Store(true)
+		_, err := conn.ExecContext(ctx, stmt)
+		st.libMode.Store(false)
+		if err != nil {
+			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+		}
+		return err
+	}
+	if err := tx(ctx, "BEGIN"); err != nil {
 		return nil, err
 	}
-	defer func() {
-		st.libMode.Store(true)
-		_, rerr := conn.ExecContext(context.Background(), "ROLLBACK")
-		st.libMode.Store(false)
-		err = withCleanup(err, rerr)
-	}()
+	defer func() { err = withCleanup(err, tx(context.Background(), "ROLLBACK")) }()
 	v := &View{scope{conn: conn}}
 	return runScoped(&v.scope, func() ([]byte, error) { return fn(v) })
 }

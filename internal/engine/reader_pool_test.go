@@ -63,3 +63,69 @@ func TestReadPoolReplacements(t *testing.T) {
 		}
 	}
 }
+
+// An interrupt may reach the driver just after SQLite started the
+// transaction. An unsuccessful rollback has the same ambiguity.
+type brokenBoundary struct {
+	readDriver
+	stmt string
+}
+
+func (b brokenBoundary) ExecContext(ctx context.Context, stmt string, args []driver.NamedValue) (driver.Result, error) {
+	if stmt == b.stmt {
+		if stmt == "BEGIN" {
+			if _, err := b.readDriver.ExecContext(ctx, stmt, args); err != nil {
+				return nil, err
+			}
+		}
+		return nil, context.Canceled
+	}
+	return b.readDriver.ExecContext(ctx, stmt, args)
+}
+
+func TestReadPoolFailedBoundary(t *testing.T) {
+	for _, stmt := range []string{"BEGIN", "ROLLBACK"} {
+		t.Run(stmt, func(t *testing.T) {
+			f := newFixture(t, 512)
+			pool := f.d.readPool()
+			pool.SetMaxOpenConns(1)
+			read := func(*View) ([]byte, error) { return nil, nil }
+			if _, err := f.d.ReadConcurrent(bg, read); err != nil {
+				t.Fatal(err)
+			}
+			c, err := pool.Conn(bg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := c.Raw(func(dc any) error {
+				pc := dc.(*readConn)
+				pc.readDriver = brokenBoundary{pc.readDriver, stmt}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			called := 0
+			callbackErr := errors.New("reader callback")
+			_, err = f.d.ReadConcurrent(bg, func(*View) ([]byte, error) {
+				called++
+				return nil, callbackErr
+			})
+			if !errors.Is(err, context.Canceled) {
+				t.Fatal(err)
+			}
+			if stmt == "BEGIN" && called != 0 || stmt == "ROLLBACK" && (called != 1 || !errors.Is(err, callbackErr)) {
+				t.Fatalf("callback called %d times, error %v", called, err)
+			}
+			if open := pool.Stats().OpenConnections; open != 0 {
+				t.Fatalf("readers still open after %s failed: %d", stmt, open)
+			}
+			if _, err := f.d.ReadConcurrent(bg, read); err != nil {
+				t.Fatalf("next reader: %v", err)
+			}
+		})
+	}
+}
