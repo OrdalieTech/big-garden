@@ -45,6 +45,7 @@ type Node struct {
 	residue     map[*engine.Residue]int64 // reserved until unlink succeeds
 	mirroring   bool                      // one replay at a time for the single spare
 	copyStopped bool                      // no more mirrors after CatchUpCopyStop
+	copyPaused  bool                      // temporary retention hold under mu
 	verifyPace  engine.ChecksumPace
 	verifyWarm  gate          // background checksum scans, independent of cold activation
 	verifyLarge gate          // optional separate slot for large warm checks
@@ -131,12 +132,12 @@ func open(ctx context.Context, cfg Config, st store.Store) (*Node, error) {
 		return nil, err
 	}
 	n.done = make(chan struct{})
-	go n.sweeper(n.cfg.CatchUpCopyStop, n.cfg.CatchUpCopyMinBytes > 0)
+	go n.sweeper(n.cfg.CatchUpCopyStop, n.cfg.CatchUpCopyPause, n.cfg.CatchUpCopyMinBytes > 0)
 	return n, nil
 }
 
 // sweeper discards the clean caches of entities idle for IdleTimeout.
-func (n *Node) sweeper(stopCopy <-chan struct{}, copies bool) {
+func (n *Node) sweeper(stopCopy <-chan struct{}, pauseCopy <-chan bool, copies bool) {
 	interval := n.cfg.Limits.IdleTimeout / 2
 	if copies {
 		interval = min(interval, time.Minute)
@@ -150,6 +151,14 @@ func (n *Node) sweeper(stopCopy <-chan struct{}, copies bool) {
 		case <-stopCopy:
 			stopCopy = nil
 			n.stopCatchUpCopy()
+		case pause, ok := <-pauseCopy:
+			if !ok {
+				pauseCopy = nil
+				continue
+			}
+			n.mu.Lock()
+			n.copyPaused = pause
+			n.mu.Unlock()
 		case <-t.C:
 		}
 		if n.sweepIdle(time.Now()) {
@@ -163,7 +172,7 @@ func (n *Node) sweeper(stopCopy <-chan struct{}, copies bool) {
 func (n *Node) sweepIdle(now time.Time) (retry bool) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if n.spare != nil && (n.copyStopped || !now.Before(n.spare.until)) {
+	if n.spare != nil && (n.copyStopped || n.copyPaused || !now.Before(n.spare.until)) {
 		retry = !n.dropCopy()
 	}
 	n.retryCleanup()
@@ -969,7 +978,7 @@ func (n *Node) mirrorRoom(e *entity, size, need int64, pages []uint32) bool {
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if n.closed || n.spare != nil || n.mirroring || n.copyStopped {
+	if n.closed || n.spare != nil || n.mirroring || n.copyStopped || n.copyPaused {
 		return false
 	}
 	_, used, _ := n.scan(time.Time{}, e)
@@ -1023,7 +1032,7 @@ func (n *Node) mirror(ctx context.Context, e *entity, old *engine.DB, size, need
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if n.closed || n.spare != nil || n.copyStopped || ctx.Err() != nil {
+	if n.closed || n.spare != nil || n.copyStopped || n.copyPaused || ctx.Err() != nil {
 		m.Discard()
 		return false
 	}
@@ -1042,7 +1051,7 @@ func (n *Node) reserveHeadroom(live *engine.DB, need int64) (*engine.Mirror, boo
 	room := n.cacheRoom(used)
 	if s := n.spare; s != nil && (s.live == live || need > room) {
 		size := s.stage.Info.Size()
-		if s.live == live && s.stage.Image == live.Published() && need <= room+size && s.stage.Intact() {
+		if !n.copyStopped && !n.copyPaused && s.live == live && s.stage.Image == live.Published() && need <= room+size && s.stage.Intact() {
 			n.spare = nil
 			n.reserved += need - size
 			return s.stage, true

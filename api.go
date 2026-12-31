@@ -101,6 +101,11 @@ type Config struct {
 	// file and stop retaining copies for the remainder of its lifetime.
 	// Readers and in-flight updates continue normally.
 	CatchUpCopyStop <-chan struct{}
+	// CatchUpCopyPause temporarily controls the same idle file. Send
+	// true to release it and suspend retention, false to allow future
+	// copies. Delivery is asynchronous. Close keeps the last setting.
+	// CatchUpCopyStop always wins. A sender must also observe shutdown.
+	CatchUpCopyPause <-chan bool
 
 	// Extend, if not nil, is called once by Open with the Node's private
 	// SQLite driver (*sqlite.Driver of modernc.org/sqlite), before any

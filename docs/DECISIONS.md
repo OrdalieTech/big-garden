@@ -522,3 +522,18 @@ A read could claim a parked file, finish the full checksum and lose the file whe
 Only a hint survives. A late claim stays outside the index. The current node with an indexed claim keeps its byte charge and omits the shortcut for stale attachment. A retry checks the current head and goes through ordinary activation. A restart uses the existing warm index and read policies. The checksum still runs to completion. A failed checksum, a replay or an error after SQLite starts opening the file cannot take this path.
 
 The change adds 22 nonblank, noncomment production lines to the existing overrun without changing the budget, public API, formats or ownership rules.
+
+## D64. Suspend optional staging retention during a temporary reservation
+
+The D46 stop is intentionally permanent. A failed transfer of a cache
+can therefore force repeated full-image I/O for the lifetime of the
+surviving reader. A second, optional receive-only configuration field
+preserves the meaning of every existing stop signal, including a send.
+It defaults to nil. Existing callers, object identities, durable formats
+and the read and write protocols are unchanged.
+
+For a reversible reservation (a rollout that can be cancelled), the owner can instead send true on `Config.CatchUpCopyPause`. The same sweeper releases the idle copy, keeps failed cleanup charged, and disables both mirror admission and retention after an in-flight replay. Sending false reopens normal admission, without building any file until the next eligible update. These requests are asynchronous. Verify free space independently before committing to a reservation. Close leaves the last setting in effect and a permanent stop always wins. The sender must handle Node shutdown.
+
+The existing sweeper handles both signals without a new goroutine.
+Read and update work in progress still drains normally. Resumption does
+not authorize reuse of any discarded or unverifiable file.

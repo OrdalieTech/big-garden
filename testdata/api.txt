@@ -79,6 +79,8 @@ type Config struct {
 
 	CatchUpCopyStop	<-chan struct{}
 
+	CatchUpCopyPause	<-chan bool
+
 	Extend	func(*sqlite.Driver) error
 
 	Key	[]byte

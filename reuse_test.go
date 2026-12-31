@@ -15,10 +15,10 @@ import (
 // Run the actual background catch-up synchronously to observe the two files
 // without timing assumptions. Keep the owner and reader on separate Nodes.
 func repeatedReader(t *testing.T, size int, reuse bool) (*Node, *Node, Ref) {
-	return readerWithStop(t, size, reuse, nil)
+	return readerWithSignals(t, size, reuse, nil, nil)
 }
 
-func readerWithStop(t *testing.T, size int, reuse bool, stop <-chan struct{}) (*Node, *Node, Ref) {
+func readerWithSignals(t *testing.T, size int, reuse bool, stop <-chan struct{}, pause <-chan bool) (*Node, *Node, Ref) {
 	t.Helper()
 	mem := newStore(t)
 	limits := func(l *Limits) {
@@ -30,7 +30,8 @@ func readerWithStop(t *testing.T, size int, reuse bool, stop <-chan struct{}) (*
 	}
 	writer := testNode(t, mem, "writer", limits)
 	cfg := writer.cfg
-	cfg.NodeID, cfg.CacheDir, cfg.CatchUpCopyStop = "reader", t.TempDir(), stop
+	cfg.NodeID, cfg.CacheDir = "reader", t.TempDir()
+	cfg.CatchUpCopyStop, cfg.CatchUpCopyPause = stop, pause
 	if reuse {
 		cfg.CatchUpCopyMinBytes = 1
 	}
@@ -422,7 +423,7 @@ func TestReuseReservesPeak(t *testing.T) {
 
 func TestReuseFailedCleanupStaysCharged(t *testing.T) {
 	stop := make(chan struct{})
-	w, n, ref := readerWithStop(t, 2, true, stop)
+	w, n, ref := readerWithSignals(t, 2, true, stop, nil)
 	advanceReader(t, w, n, ref, 1)
 	slot := n.spare
 	if slot == nil {
@@ -470,9 +471,79 @@ func TestReuseFailedCleanupStaysCharged(t *testing.T) {
 	}
 }
 
+func TestReusePause(t *testing.T) {
+	stop := make(chan struct{})
+	pause := make(chan bool)
+	w, r, ref := readerWithSignals(t, 2, true, stop, pause)
+	// Returning from the second send implies the first sweep finished.
+	set := func(value bool) {
+		t.Helper()
+		for range 2 {
+			select {
+			case pause <- value:
+			case <-time.After(5 * time.Second):
+				t.Fatal("no pause receiver")
+			}
+		}
+	}
+	check := func(want bool, reused uint64) {
+		t.Helper()
+		s := r.Stats()
+		if (s.CatchUpCopyBytes > 0) != want || s.ReusedCatchUps != reused {
+			t.Fatalf("retained %d bytes, reused %d", s.CatchUpCopyBytes, s.ReusedCatchUps)
+		}
+	}
+	advanceReader(t, w, r, ref, 1)
+	check(true, 0)
+	set(true)
+	check(false, 0)
+	advanceReader(t, w, r, ref, 2)
+	check(false, 0)
+	set(false)
+	advanceReader(t, w, r, ref, 3)
+	check(true, 0)
+	advanceReader(t, w, r, ref, 4)
+	check(true, 1)
+	close(stop)
+	end := time.Now().Add(5 * time.Second)
+	for r.Stats().CatchUpCopyBytes > 0 {
+		if time.Now().After(end) {
+			t.Fatal("stop not consumed")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	set(false)
+	close(pause)
+	advanceReader(t, w, r, ref, 5)
+	check(false, 1)
+}
+
+func TestReusePauseClosed(t *testing.T) {
+	pause := make(chan bool)
+	w, r, ref := readerWithSignals(t, 2, true, nil, pause)
+	advanceReader(t, w, r, ref, 1)
+	select {
+	case pause <- true:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no pause receiver")
+	}
+	close(pause)
+	end := time.Now().Add(5 * time.Second)
+	for r.Stats().CatchUpCopyBytes > 0 {
+		if time.Now().After(end) {
+			t.Fatal("pause not consumed")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	advanceReader(t, w, r, ref, 2)
+	if s := r.Stats(); s.CatchUpCopyBytes != 0 || s.ReusedCatchUps != 0 {
+		t.Fatalf("resumed after channel closed: %+v", s)
+	}
+}
+
 func TestReuseStop(t *testing.T) {
 	stop := make(chan struct{})
-	w, r, ref := readerWithStop(t, 2, true, stop)
+	w, r, ref := readerWithSignals(t, 2, true, stop, nil)
 	advanceReader(t, w, r, ref, 1)
 	if r.Stats().CatchUpCopyBytes == 0 {
 		t.Fatal("no mirror")

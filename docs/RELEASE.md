@@ -1,3 +1,11 @@
+# Release v0.8.8 (2026-12-31)
+
+A canceled read can leave a verified warm file available for the next reader. This applies only before SQLite starts opening an unchanged file, after verification and a clean close. Recovery preserves a peer's newer file. The next reader must complete the usual checks. The regression test reproduces losing the file on v0.8.7 and verifies a retry without downloading a snapshot.
+
+The new optional `Config.CatchUpCopyPause` field lets operators temporarily release the idle staging copy. Send true to suspend retention and false to permit future copies. The signal is asynchronous. Verify free space separately. Closing the channel preserves the last setting. The existing `CatchUpCopyStop` signal remains permanent. Callers using keyed literals can leave the field unset. Unkeyed Config literals need updating. No wire, file format or consistency rules change.
+
+Full plain and sealed race runs passed across 14 tested packages each. Native tests, vet and six RustFS packages passed. The first plain race run missed the 50 ms restart deadline once and the first RustFS run timed out on a single core. Both suites passed unchanged on rerun. The changes do not establish a general latency improvement. Production code totals 9,982 lines against the 8,300 target, up from 9,950. All other footprint checks passed.
+
 # Release v0.8.7 (2026-12-30)
 
 A follower can keep a staging copy after a single small truncation. It counts discarded pages and carried frames against the same strict replay limit and charges the peak file size through cleanup. Existing multi-delta limits still apply. In a local 32 MiB delete/update test the copy was reusable at 20 of 20 swaps, up from 10. Median bytes read and written by the process per pair fell from 67,070,502 to 543,288 on tmpfs. All live and spare images matched the writer. Process counters do not measure physical disk throughput.
